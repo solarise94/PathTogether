@@ -80,12 +80,13 @@ describe("TMAP 头部嗅探（复制前有界探测）", () => {
 });
 
 describe("TMAP 命名与常量", () => {
-	it("outputFileName 剥掉 .tmap（大小写不敏感）并按 profile 命名", () => {
+	it("outputFileName 剥掉 .tmap（大小写不敏感）并按通道数命名", () => {
+		// TMAP06 是单幅明场图像：OME 封装也保持 .tif
 		const ome = { outputProfile: E.OUTPUT_PROFILES.BF_OME };
 		const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC };
-		expect(E.outputFileName("scan.tmap", ome)).toBe("scan.ome.tif");
+		expect(E.outputFileName("scan.tmap", ome)).toBe("scan.tif");
 		expect(E.outputFileName("SCAN.TMAP", classic)).toBe("SCAN.tif");
-		expect(E.outputFileName("slide.TMAP", ome)).toBe("slide.ome.tif");
+		expect(E.outputFileName("slide.TMAP", ome)).toBe("slide.tif");
 	});
 
 	it("适配器常量与核心一致（v1 / 绝对坐标金字塔 / compose 指纹）", () => {

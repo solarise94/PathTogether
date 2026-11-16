@@ -935,9 +935,6 @@
       <button id="import-tab-local" type="button" class="drawer-tab active" role="tab"
               aria-selected="true" aria-controls="import-panel-local"
               data-i18n="imp.tab.local">本地文件</button>
-      <button id="import-tab-baidu" type="button" class="drawer-tab" role="tab"
-              aria-selected="false" aria-controls="import-panel-baidu"
-              data-i18n="imp.tab.baidu">百度分享</button>
     </div>
     <div class="drawer-body">
       <section id="import-panel-local" class="drawer-panel" role="tabpanel" aria-labelledby="import-tab-local">
@@ -1013,46 +1010,6 @@
             <div id="fr-result" class="fr-result" role="status" hidden></div>
           </div>
           <div id="fr-recent" class="fr-recent"></div>
-        </div>
-      </section>
-      <section id="import-panel-baidu" class="drawer-panel" role="tabpanel"
-               aria-labelledby="import-tab-baidu" hidden>
-        <div id="baidu-cap-status" class="imp-cap-status" role="status" data-i18n="bd.cap.loading">能力检测中…</div>
-        <div class="imp-block" id="baidu-input-block">
-          <label class="imp-field" for="baidu-share-text">
-            <span data-i18n="bd.share.label">分享链接</span>
-            <textarea id="baidu-share-text" rows="3" autocomplete="off"></textarea>
-          </label>
-          <label class="imp-field" for="baidu-extract-code">
-            <span data-i18n="bd.code.label">提取码（可选）</span>
-            <input id="baidu-extract-code" type="text" maxlength="16" autocomplete="off" />
-          </label>
-          <button id="baidu-list-btn" type="button" class="btn primary block"
-                  data-i18n="bd.list.btn">读取文件列表</button>
-          <p class="imp-hint" data-i18n="bd.list.hint">此步骤只读取文件列表，不会转存或下载</p>
-          <div id="baidu-enum-status" class="imp-hint" role="status" hidden></div>
-        </div>
-        <div class="imp-block" id="baidu-candidates-block" hidden>
-          <input id="baidu-search" type="search" class="slide-search" autocomplete="off"
-                 placeholder="按名称过滤…" data-i18n-ph="bd.search.ph"
-                 aria-label="按名称过滤候选列表" data-i18n-aria="bd.search.aria" />
-          <div id="baidu-candidate-list" class="baidu-candidate-list"></div>
-          <div class="baidu-pager">
-            <button id="baidu-prev-btn" type="button" class="btn secondary small"
-                    data-i18n="bd.page.prev">上一页</button>
-            <span id="baidu-page-info" class="imp-hint"></span>
-            <button id="baidu-next-btn" type="button" class="btn secondary small"
-                    data-i18n="bd.page.next">下一页</button>
-          </div>
-          <div id="baidu-selection-summary" class="imp-hint"></div>
-          <label class="imp-field" for="baidu-target-select">
-            <span data-i18n="imp.target.label">目标位置</span>
-            <select id="baidu-target-select" class="select"></select>
-          </label>
-          <button id="baidu-import-btn" type="button" class="btn primary block"
-                  data-i18n="bd.import.btn">开始导入</button>
-          <div id="baidu-import-status" class="imp-hint" role="status" hidden></div>
-          <div id="baidu-import-items" class="baidu-import-items"></div>
         </div>
       </section>
       {# P2 复核 2026-10-20（问题 3）：上传队列与选择文件的同一面板。抽屉打开

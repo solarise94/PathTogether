@@ -78,6 +78,17 @@ import upload_task_store
 _LOG = logging.getLogger(__name__)
 
 
+def _normalize_tiff_name(slide_id, upload_root):
+    # Publication is shared by native uploads, ZIP items and standalone imports.
+    # Unknown metadata must preserve the source name, never block a valid upload.
+    import slide_naming
+    try:
+        slide_naming.normalize_default_tiff_name(slide_id, upload_root=upload_root)
+    except Exception:
+        _LOG.warning("TIFF name normalization skipped (slide=%s)",
+                     slide_id, exc_info=True)
+
+
 class PublishError(Exception):
     """发布编排业务异常（调用方按 code 映射稳定错误响应/恢复路径）。
 
@@ -463,6 +474,7 @@ def publish_with_channel(task_ref, generation, slide_id, channel,
             "资产不在 staging/ready（state=%r）——不能发布" % desc.asset_state,
             deterministic=True, task=task)
 
+    _normalize_tiff_name(slide_id, upload_root)
     sha256 = intent.get("sha256") or ""
     accounted = int(intent.get("accounted_bytes") or 0)
     if accounted <= 0:
@@ -711,6 +723,7 @@ def publish_batch_item(task_ref, generation, slide_id, manifest, *,
         except OSError as e:
             raise PublishError("staging_io_error", "发布 IO 故障：%s" % e,
                                deterministic=False) from e
+    _normalize_tiff_name(slide_id, upload_root)
     conn = _connect()
     try:
         with pg_store.transaction(conn):
@@ -765,6 +778,7 @@ def publish_standalone(slide_id, manifest, staging, *, sha256,
         except OSError as e:
             raise PublishError("staging_io_error", "发布 IO 故障：%s" % e,
                                deterministic=False) from e
+    _normalize_tiff_name(slide_id, upload_root)
     conn = _connect()
     try:
         with pg_store.transaction(conn):

@@ -231,11 +231,12 @@ describe("raster sniff（有界 staging 前探测）", () => {
 // ---- 命名与常量 ---------------------------------------------------------- //
 
 describe("raster 命名与常量", () => {
-	it("outputFileName 剥掉 .bmp/.jpg/.jpeg 并按 profile 命名", () => {
+	it("outputFileName 剥掉 .bmp/.jpg/.jpeg 并按通道数命名", () => {
+		// 普通图片是单幅颜色图像：OME 封装也保持 .tif
 		const ome = { outputProfile: E.OUTPUT_PROFILES.BF_OME } as never;
 		const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC } as never;
 		for (const n of ["a.bmp", "b.jpg", "c.jpeg", "d.BMP"]) {
-			expect(E.outputFileName(n, ome)).toBe(`${n.replace(/\.[^.]+$/, "")}.ome.tif`);
+			expect(E.outputFileName(n, ome)).toBe(`${n.replace(/\.[^.]+$/, "")}.tif`);
 			expect(E.outputFileName(n, classic)).toBe(`${n.replace(/\.[^.]+$/, "")}.tif`);
 		}
 	});

@@ -138,10 +138,11 @@ describe("BIF sniff（有界 staging 前探测）", () => {
 });
 
 describe("BIF 命名与常量", () => {
-	it("outputFileName 剥掉 .bif 并按 profile 命名", () => {
+	it("outputFileName 剥掉 .bif 并按通道数命名", () => {
+		// BIF 是单幅颜色图像：OME 封装也保持 .tif
 		const ome = { outputProfile: E.OUTPUT_PROFILES.BF_OME };
 		const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC };
-		expect(E.outputFileName("OS-2.bif", ome)).toBe("OS-2.ome.tif");
+		expect(E.outputFileName("OS-2.bif", ome)).toBe("OS-2.tif");
 		expect(E.outputFileName("OS-2.bif", classic)).toBe("OS-2.tif");
 	});
 

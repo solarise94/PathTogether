@@ -43,17 +43,30 @@ describe("output profile helpers (engine.js)", () => {
 		expect(E.profileFitsModality("fl-ome", "fluorescence")).toBe(true);
 	});
 
-	it("file names follow the core format, then the recorded profile", () => {
-		expect(E.outputFileName("a.kfb", { result: { format: FMT_BF_OME } })).toBe("a.ome.tif");
+	it("file names follow independent channels, not the output container", () => {
+		// One color image stays .tif even when the core writes OME-XML.
+		expect(E.outputFileName("a.kfb", { result: { format: FMT_BF_OME } })).toBe("a.tif");
 		expect(E.outputFileName("a.kfb", { result: { format: FMT_CLASSIC } })).toBe("a.tif");
-		expect(E.outputFileName("b.KFBF", { result: { format: FMT_FL } })).toBe("b.ome.tif");
+		// Several independent channels are the only OME-TIFF case.
+		expect(E.outputFileName("b.KFBF", {
+			result: { format: FMT_FL, channels: [{}, {}, {}] },
+		})).toBe("b.ome.tif");
+		// An explicitly single-channel fluorescence result is not multicolor.
+		expect(E.outputFileName("c.kfbf", {
+			result: { format: FMT_FL, channels: [{}] },
+		})).toBe("c.tif");
 		// a legacy ready job: the format decides even if a stale field says otherwise
 		expect(E.outputFileName("a.kfb",
 			{ outputProfile: "bf-ome", result: { format: FMT_CLASSIC } })).toBe("a.tif");
-		// no result yet: recorded profile; no profile at all: legacy default
-		expect(E.outputFileName("a.kfb", { modality: "brightfield", outputProfile: "bf-ome" })).toBe("a.ome.tif");
+		// no result yet: rgb OME profile is still one image; unknown channels on
+		// fl-ome keep the multichannel suffix
+		expect(E.outputFileName("a.kfb", { modality: "brightfield", outputProfile: "bf-ome" })).toBe("a.tif");
+		expect(E.outputFileName("a.kfb", { modality: "fluorescence" })).toBe("a.ome.tif");
 		expect(E.outputFileName("a.kfb", { modality: "brightfield" })).toBe("a.tif");
-		expect(E.outputFileName("", { result: { format: FMT_BF_OME } })).toBe("slide.ome.tif");
+		expect(E.outputFileName("", { result: { format: FMT_BF_OME } })).toBe("slide.tif");
+		// reopening an OME-TIFF must not accumulate `.ome` suffixes
+		expect(E.outputFileName("x.ome.tif", { result: { format: FMT_BF_OME } })).toBe("x.tif");
+		expect(E.outputFileName("x.OME.TIFF", { result: { format: FMT_CLASSIC } })).toBe("x.tif");
 	});
 
 	it("save dialog filter matches the suggested name", () => {

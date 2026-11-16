@@ -515,14 +515,21 @@ describe("bundle job list + result wiring (page source)", () => {
 		expect(runnerSrc).toMatch(/F3: a prepared bundle never needs the File again/);
 	});
 	it("MRXS output names drop the .mrxs suffix (entry stem)", () => {
+		// 单幅颜色图像 → .tif；只有真正的多通道结果才加 .ome
 		expect(E.outputFileName("CMU-1.mrxs", { result: { format: "ome-bigtiff-subifd-rgb-jpeg-pyramid" } }))
-			.toBe("CMU-1.ome.tif");
+			.toBe("CMU-1.tif");
 		expect(E.outputFileName("bf.kfb", { result: { format: "ome-bigtiff-subifd-rgb-jpeg-pyramid" } }))
-			.toBe("bf.ome.tif");
+			.toBe("bf.tif");
+		expect(E.outputFileName("fl.kfbf", {
+			result: {
+				format: "ome-bigtiff-subifd-multichannel-jpeg-passthrough",
+				channels: [{}, {}],
+			},
+		})).toBe("fl.ome.tif");
 	});
 	it("SVS output names drop the .svs suffix", () => {
 		expect(E.outputFileName("CMU-1.svs", { result: { format: "ome-bigtiff-subifd-rgb-jpeg-pyramid" } }))
-			.toBe("CMU-1.ome.tif");
+			.toBe("CMU-1.tif");
 		expect(E.outputFileName("CMU-1.SVS", { result: { format: "classic-bigtiff-jpeg-pyramid" } }))
 			.toBe("CMU-1.tif");
 	});

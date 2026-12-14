@@ -522,6 +522,44 @@ describe("cancel semantics (bug 3)", () => {
 	});
 });
 
+describe("discard settled artifacts", () => {
+	it("does not report a deferred cleanup as a successful deletion", async () => {
+		await seedJob("job-B", preparedRecord({ state: "ready", upload: { state: "failed" } }));
+		const { runner } = await makeRunner();
+		const dir = await root.getDirectoryHandle("slide-jobs");
+		dir.removeEntry = async () => { throw new Error("blocked"); };
+		await expect(runner.discardJob("job-B")).rejects.toMatchObject({
+			error: { cleanupPending: true },
+		});
+		expect(await dirExists("job-B")).toBe(true);
+		expect((await runner._readRegistry()).jobs).toContainEqual(expect.objectContaining({ id: "job-B" }));
+	});
+
+	it("waits for the last upload record write before checking its state", async () => {
+		await seedJob("job-B", preparedRecord({ state: "ready", upload: { state: "uploading" } }));
+		const { runner } = await makeRunner();
+		const writing = runner.setJobUpload("job-B", { state: "published", slideId: "slide" });
+		await Promise.all([runner.discardJob("job-B"), writing]);
+		expect(await dirExists("job-B")).toBe(false);
+	});
+
+	it.each(["published", "cancelled", "failed"])("removes %s without interrupting another conversion", async (state) => {
+		await seedJob("job-A", preparedRecord());
+		await seedJob("job-B", preparedRecord({
+			state: state === "failed" ? "exported" : "ready",
+			upload: { state, ingestionId: "finished" },
+		}));
+		const { runner, worker } = await makeRunner();
+		const a = await runner.startJob(null, { jobId: "job-A" });
+		await runner.discardJob("job-B");
+		expect(await dirExists("job-B")).toBe(false);
+		expect(await dirExists("job-A")).toBe(true);
+		expect(worker.terminated).toBe(false);
+		await runner.cancelJob();
+		await a.done;
+	});
+});
+
 describe("discard of the converting job (bug 4)", () => {
 	it("terminates the worker first and deletes promptly (no release-source behind the wasm call)", async () => {
 		await seedJob("job-A", preparedRecord());

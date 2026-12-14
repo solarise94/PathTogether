@@ -3,7 +3,7 @@
  *
  * 加载面（设计 §9.2 前言）：inline-convert.js / slide-sniff.js / cos-uploader.js
  * 是 classic script，用 `new Function` 加载；ES module 只能顶层 import。本文件
- * 只驱动前三个 + 一个注入的假 runner/假 engine（真 wasm 由 e2e 覆盖）。
+ * 改绑测试使用真 runner 和内存记录，其他场景可注入替身（真 wasm 由 e2e 覆盖）。
  *
  * 覆盖设计 §9.2 的条目：
  *   1  判定表穷举（routeFor 与真 slide-sniff + 真 engine 嗅探一致）
@@ -31,10 +31,12 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SlideToolsRunner } from "../../static/tools/slide-transform/runner.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
 const appSrc = readFileSync(resolve(root, "static/app.js"), "utf8");
+const cosSrc = readFileSync(resolve(root, "static/upload/cos-uploader.js"), "utf8");
 const inlineSrc = readFileSync(
 	resolve(root, "static/upload/inline-convert.js"), "utf8");
 const sniffSrc = readFileSync(
@@ -56,6 +58,7 @@ function loadInline() {
 	const w: W = {};
 	// 模板加载顺序（templates/index.html）：slide-sniff → mrxs-companion →
 	// inline-convert。协助模块读 window.HP_MRXS_COMPANION，同窗口装载。
+	new Function("window", cosSrc)(w);
 	new Function("window", sniffSrc)(w);
 	new Function("window", companionSrc)(w);
 	new Function("window", inlineSrc)(w);
@@ -318,6 +321,7 @@ function mkOrch(over: {
 			},
 			refresh() { },
 			remove() { removed += 1; },
+			confirmAbandon: () => true,
 		},
 		account: over.account || (() => "u1"),
 		// 复核 #4：身份就绪信号（bindIntent/uploadArtifact 的写归属闸）。
@@ -945,7 +949,7 @@ describe("刷新恢复（§6.2，不自动开始）", () => {
 		expect((sj?.[2] as { jobId: string }).jobId).toBe("j2");
 	});
 
-	it("两组渲染：已收口（published）记录也必须有行，且只给删除入口（A2）", async () => {
+	it("已上传记录即使缺少切片 ID 也保留清理入口", async () => {
 		const h = mkOrch({
 			runner: { listJobs: () => Promise.resolve([
 				jobOf({ id: "j_unfinished", state: "planned" }),
@@ -957,8 +961,8 @@ describe("刷新恢复（§6.2，不自动开始）", () => {
 		expect(made).toHaveLength(3);      // 已收口的**没有**被过滤掉
 		const pub = made.find((e) => e.id === "j_published")!;
 		expect(pub.state).toBe("done");
-		const kinds = h.I ? [] : [];
-		void kinds;
+		expect(pub.stage?.key).toBe("upload.stage.done");
+		expect(pub.slideId).toBeNull();
 	});
 
 	it("非本面板渠道（intent.channel 缺失/不同）一律不列", async () => {
@@ -1581,7 +1585,8 @@ describe("独立评审复现：账号归属 / 取消边界 / 磁盘门 reject（
 	}
 	/// repro 的 scenario 夹具：假 runner（可推迟 artifactView）+ 假 api +
 	/// app.js 的真 uploadEntryArtifact 切片
-	function scenario(opts: { deferArtifact?: boolean; owner?: string; current?: string } = {}) {
+	function scenario(opts: { deferArtifact?: boolean; owner?: string; current?: string;
+		result?: Record<string, unknown>; firstCreate?: Promise<{ job_id: string }> } = {}) {
 		const deferArtifact = opts.deferArtifact ?? false;
 		const owner = opts.owner ?? "user-A";
 		const current = opts.current ?? "user-A";
@@ -1600,14 +1605,16 @@ describe("独立评审复现：账号归属 / 取消边界 / 磁盘门 reject（
 				account: owner, target: { pid: "original-project" } },
 			result: { outputBytes: artifact.size, format: fmt },
 		};
-		const runner = {
-			listJobs: async () => [job],
-			getJob: async () => job,
-			setJobUpload: async (_id: string, patch: Record<string, unknown>) => {
-				job.upload = { ...(job.upload || {}), ...patch };
-			},
-			setJobIntent: async (_id: string, patch: Record<string, unknown>) => {
-				job.intent = { ...job.intent, ...patch };
+		// 使用生产运行器的写入逻辑，只替换本地文件读写。读取返回快照，
+		// 避免改绑靠修改同一对象而意外通过，刷新时重新读取落盘结果。
+		const writes: Array<typeof job> = [];
+		const runner = Object.assign(new SlideToolsRunner(), {
+			listJobs: async () => [structuredClone(job)],
+			getJob: async () => structuredClone(job),
+			_readJobRecord: async () => structuredClone(job),
+			_writeJobRecordNow: async (_id: string, next: typeof job) => {
+				writes.push(structuredClone(next));
+				Object.assign(job, structuredClone(next));
 			},
 			artifactView: () => {
 				artifactRequested = true;
@@ -1615,12 +1622,18 @@ describe("独立评审复现：账号归属 / 取消边界 / 磁盘门 reject（
 					? new Promise((r) => { fileResolve = r as (f: unknown) => void; })
 					: Promise.resolve(artifact);
 			},
-		};
+		});
+		let firstCreate = opts.firstCreate;
 		const api = async (url: string, init: { method?: string } = {}) => {
 			calls.push({ url, method: init.method || "GET", account: current });
+			if (firstCreate && url === "/api/ingestions") {
+				const pending = firstCreate;
+				firstCreate = undefined;
+				return { ok: true, status: 200, json: () => pending };
+			}
 			return { ok: true, status: 200, json: async () => url === "/api/ingestions"
 				? { job_id: "inj-new", stage: "preparing" }
-				: { stage: "viewable", slide_id: "sld-new" } };
+				: { stage: "viewable", ...(opts.result || { slide_id: "sld-new" }) } };
 		};
 		// app.js 的真 uploadEntryArtifact 切片（同 repro；t/humanSize 只是
 		// 进度事件的渲染依赖，注入桩避免未定义引用；authInfoReady 是复核
@@ -1643,7 +1656,7 @@ describe("独立评审复现：账号归属 / 取消边界 / 磁盘门 reject（
 			() => {}, (k: string) => k, (n: number) => String(n),
 			() => Promise.resolve(), false, (k: string) => k) as
 			(e: Entry, a: unknown) => Promise<unknown>;
-		const orch = (w.HP_INLINE_CONVERT as {
+		const reload = () => (w.HP_INLINE_CONVERT as {
 			createOrchestrator: (d: Record<string, unknown>) => Orch;
 		}).createOrchestrator({
 			runner,
@@ -1655,13 +1668,163 @@ describe("独立评审复现：账号归属 / 取消边界 / 磁盘门 reject（
 			account: () => current,
 			apiFetch: api,
 			onArtifact: actualOnArtifact,
+			// Web Locks 在回调结束后异步释放。模拟工作台的等锁重试，缩短测试等待。
+			setTimer: (fn: () => void, ms: number) => setTimeout(fn, Math.min(ms, 20)),
 			ui: {},
 		});
-		return { orch, calls, job,
+		return { orch: reload(), reload, calls, job, writes, runner,
 			requested: () => artifactRequested,
 			resolveArtifact: () => fileResolve!(artifact),
 			kindsOf: (e: Entry) => kindsFn(w)(e) };
 	}
+
+	it.each([
+		{ slide_id: "sld-first" },
+		{ items: [{ state: "failed", slide_id: "wrong" }, { state: "published" },
+			{ state: "published", slide_id: "sld-first" }, { state: "published", slide_id: "sld-next" }] },
+		{ conversion: { slide_id: "sld-first" } },
+	])("上传引擎和当前行保存相同的打开目标 %j", async (result) => {
+		const h = scenario({ result });
+		const [e] = await h.orch.restore();
+		h.orch.act(e.id, "continue");
+		await until(() => e.state === "done");
+		expect(h.job.upload).toMatchObject({ state: "published", slideId: "sld-first" });
+		expect(e.slideId).toBe("sld-first");
+		expect(h.kindsOf(e)).toContain("openSlide");
+	});
+
+	it("取消时创建仍在途，迟到的旧任务不能覆盖重传结果", async () => {
+		let finish!: (value: { job_id: string }) => void;
+		const h = scenario({ firstCreate: new Promise(resolve => { finish = resolve; }) });
+		const [e] = await h.orch.restore();
+		h.orch.act(e.id, "continue");
+		await until(() => h.calls.some(c => c.url === "/api/ingestions"));
+		h.orch.cancel(e);
+		expect(e.state).toBe("cancelled");
+		h.orch.act(e.id, "reupload");
+		await until(() => e.state === "done");
+		expect(h.writes[0].upload?.state).toBe("cancelled");
+		finish({ job_id: "inj-old" });
+		await until(() => h.calls.some(c => c.url === "/api/ingestions/inj-old/cancel"));
+		expect(h.job.upload).toMatchObject({ state: "published", ingestionId: "inj-new", slideId: "sld-new" });
+	});
+
+	it("服务端返回明确取消时保留产物，显式重传换键且创建新任务", async () => {
+		const result: Record<string, unknown> = {
+			stage: "terminal", state: "cancelled", fail_code: "cancelled_by_user",
+		};
+		const h = scenario({ result });
+		const [e] = await h.orch.restore();
+		h.orch.act(e.id, "continue");
+		await until(() => e.state === "cancelled");
+		expect(h.job.upload?.state).toBe("cancelled");
+		expect(h.kindsOf(e)).toContain("reupload");
+		const oldKey = e.idemNonce;
+		expect(oldKey).toBeTruthy();
+		Object.assign(result, { stage: "viewable", state: "completed", slide_id: "sld-retry" });
+		h.orch.act(e.id, "reupload");
+		await until(() => e.state === "done");
+		expect(e.idemNonce).not.toBe(oldKey);
+		expect(h.calls.filter(c => c.url === "/api/ingestions" && c.method === "POST")).toHaveLength(2);
+		expect(h.job.upload).toMatchObject({ state: "published", slideId: "sld-retry" });
+	});
+
+	it.each(["failed", "cancelled"])("跨账号 %s 改绑后按真实终态停放", async (state) => {
+		const h = scenario({ owner: "original-user", current: "different-user" });
+		h.job.upload = { ingestionId: "old", state, slideId: "sld-before", account: "original-user" };
+		const [e] = await h.orch.restore();
+		expect(h.kindsOf(e)).toEqual(["rebindAccount", "discard"]);
+		h.orch.act(e.id, "reupload");
+		expect(e.state).toBe("account_mismatch");
+		h.orch.act(e.id, "rebind");
+		await until(() => e.state !== "account_mismatch");
+		for (const row of [e, ...await h.reload().restore()]) {
+			expect(row).toMatchObject({ parked: true, slideId: null,
+				state: state === "failed" ? "upload_failed" : "cancelled" });
+			expect(h.kindsOf(row)).toContain("reupload");
+			expect(h.kindsOf(row)).not.toContain("openSlide");
+		}
+		expect(h.calls).toEqual([]);
+	});
+
+	it.each(["ready", "exported", "failed", "paused"])("跨账号 published 改绑并刷新，%s 产物不继承旧账号发布结果", async (state) => {
+		const h = scenario({ owner: "original-user", current: "different-user" });
+		h.job.state = state;
+		h.job.upload = { ingestionId: "old", state: "published", slideId: "sld-before",
+			account: "original-user", confirmedParts: [1], error: "old", errorDetail: "old" };
+		const [e] = await h.orch.restore();
+		expect(h.kindsOf(e)).toEqual(["rebindAccount", "discard"]);
+		h.orch.act(e.id, "rebind");
+		await until(() => e.state !== "account_mismatch");
+		expect(h.writes).toHaveLength(1);
+		expect(h.job.intent.account).toBe("different-user");
+		expect(h.job.upload).toMatchObject({ ingestionId: null, state: null, confirmedParts: [],
+			slideId: null, error: null, errorDetail: null, account: "different-user" });
+		const fresh = h.reload();
+		const [restored] = await fresh.restore();
+		const ready = state === "ready" || state === "exported";
+		for (const row of [e, restored]) {
+			expect(row).toMatchObject({ parked: true, slideId: null, uploadState: null,
+				state: ready ? "upload_queued" : "done" });
+			expect(row.stage?.key).toBe(ready ? "upload.inline.stage.resumable" : "upload.inline.stage.settled");
+			expect(h.kindsOf(row)).not.toContain("openSlide");
+			expect(h.kindsOf(row).includes("continueUpload")).toBe(ready);
+			expect(h.kindsOf(row)).not.toContain("reupload");
+		}
+		await flush();
+		expect(h.requested()).toBe(false);
+		expect(h.calls).toEqual([]);
+		if (ready) {
+			fresh.act(restored.id, "continue");
+			await until(() => restored.state === "done");
+			expect(h.calls.filter(c => c.url === "/api/ingestions" && c.method === "POST"))
+				.toEqual([{ url: "/api/ingestions", method: "POST", account: "different-user" }]);
+			expect(restored.slideId).toBe("sld-new");
+			expect(h.kindsOf(restored)).toContain("openSlide");
+		}
+	});
+
+	it("已发布记录改绑写入失败时保留原归属，不出现半改绑", async () => {
+		const h = scenario({ owner: "original-user", current: "different-user" });
+		h.job.upload = { state: "published", slideId: "sld-before", account: "original-user" };
+		const before = structuredClone(h.job);
+		const [e] = await h.orch.restore();
+		const write = vi.spyOn(h.runner, "_writeJobRecordNow").mockRejectedValueOnce(new Error("disk"));
+		h.orch.act(e.id, "rebind");
+		await flush();
+		expect(write).toHaveBeenCalledTimes(1);
+		expect(h.job).toEqual(before);
+		expect(h.kindsOf(e)).toEqual(["rebindAccount", "discard"]);
+		expect(e.slideId).toBeNull();
+		expect(h.calls).toEqual([]);
+	});
+
+	it("同页切换账号后重新核验已发布切片，回到原账号可再次打开", async () => {
+		let account = "original-user";
+		const job = { id: "published", state: "ready",
+			intent: { channel: "workbench-inline", state: "pending", account },
+			upload: { state: "published", slideId: "sld-before", account } };
+		const h = mkOrch({ account: () => account,
+			runner: { listJobs: async () => [job], getJob: async () => job } });
+		const [e] = await h.orch.restore();
+		expect(e.slideId).toBe("sld-before");
+		account = "different-user";
+		await h.orch.recheckOwnership();
+		expect(e).toMatchObject({ state: "account_mismatch", slideId: null });
+		account = "original-user";
+		await h.orch.recheckOwnership();
+		expect(e).toMatchObject({ state: "done", slideId: "sld-before", parked: true });
+		expect(h.cos.uploads).toHaveLength(0);
+	});
+
+	it("旧版只改了 intent 的已发布记录不能打开原账号切片", async () => {
+		const h = scenario();
+		h.job.upload = { state: "published", slideId: "sld-before", account: "original-user" };
+		const [e] = await h.orch.restore();
+		expect(e.slideId).toBeNull();
+		expect(h.kindsOf(e)).toEqual(["rebindAccount", "discard"]);
+		expect(h.calls).toEqual([]);
+	});
 
 	it("#2 换账号：他人待传记录恢复后不给「继续」、绝不静默入库；显式改绑后才继续", async () => {
 		const h = scenario({ owner: "original-user", current: "different-user" });
@@ -1697,6 +1860,7 @@ describe("独立评审复现：账号归属 / 取消边界 / 磁盘门 reject（
 		h.orch.cancel(e);
 		expect(e.state).toBe("cancelled");     // 与 repro 相同
 		expect(h.calls.length).toBe(0);        // 与 repro 相同
+		await until(() => h.job.upload?.state === "cancelled");
 		h.resolveArtifact();
 		// repro 在这里等 POST 发生（演示缺陷）；固定行为是绝不 POST，且
 		// 上传槽已释放（后续条目可再入队——释放正确性由锁用例覆盖）
@@ -2340,9 +2504,9 @@ describe("上传行按钮（§6.3 是按钮全集的唯一权威）", () => {
 		// 散文件 bundle：类型化说明 → 选择文件夹（不是重选文件）；无 jobId
 		// → 也不会有「删除本地产物」（散文件从未建任务，无可删产物）
 		expect(up.inlineButtonKinds({ state: "convert_failed", jobId: null,
-			error: { code: "need_bundle" } })).toEqual(["chooseFolder"]);
+			error: { code: "need_bundle" } })).toEqual(["chooseFolder", "collapse"]);
 		expect(kinds("convert_failed", { error: { code: "need_bundle" } }))
-			.toEqual(["chooseFolder", "discard"]);
+			.toEqual(["chooseFolder", "collapse", "discard"]);
 		// MRXS 协助行：带切片名的「选择文件夹」+ 重新选择文件 + 取消；
 		// 确认态只有「使用此文件夹 / 重新选择」
 		expect(up.inlineButtonKinds({ state: "need_folder", jobId: null,

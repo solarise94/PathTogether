@@ -562,6 +562,18 @@
     return /^[0-9a-fA-F]{32}$/.test(s) ? s.toLowerCase() : null;
   }
 
+  // 同一目标用于本地发布记录和工作台「打开切片」。zip 仅取已发布且有 ID 的项。
+  function publishedSlideId(body) {
+    if (!body) return null;
+    if (body.slide_id) return body.slide_id;
+    var items = Array.isArray(body.items) ? body.items : [];
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      if (item && item.state === "published" && item.slide_id) return item.slide_id;
+    }
+    return (body.conversion && body.conversion.slide_id) || null;
+  }
+
   function createUpload(opts) {
     var cfg = opts.config;
     var apiFetch = opts.apiFetch;
@@ -1066,6 +1078,11 @@
           return delay(2000).then(drive);
         }
         if (st === "terminal") {
+          // 另一标签页或自动撤销也可能先结束这个任务，不能把明确取消写成上传失败。
+          if (b.state === "cancelled" && b.fail_code === "cancelled_by_user") {
+            quiet(storage.remove(jobId));
+            return { cancelled: true };
+          }
           // 等待超时/过期/失败：终态任务不再恢复
           // 复核修复：fail_detail（安全白名单细节，如 raster_format_mismatch）
           // 随终态一起落到记录——刷新/恢复行才能给出针对性文案，而不是只
@@ -1278,7 +1295,7 @@
     }
 
     function succeed(b) {
-      quiet(storage.complete(jobId, { succeeded: true, slide_id: b.slide_id || null }));
+      quiet(storage.complete(jobId, { succeeded: true, slide_id: publishedSlideId(b) }));
       return { ok: true, body: b };
     }
 
@@ -1353,6 +1370,8 @@
         body: JSON.stringify(createBody),
       }).then(jsonBody).then(function (res) {
         if (res.ok && res.body && res.body.job_id) {
+          // 取消时创建仍在途，迟到的旧任务不得覆盖本地重传记录。
+          if (stopped) return abandonUnsaved(res.body.job_id, { cancelled: true });
           jobId = res.body.job_id;
           // 任何请求之前先持久化任务记录；异步适配器（OPFS）返回 Promise，
           // 等它落盘——否则此刻刷新会留下无记录的服务端任务，再点就建第二个。
@@ -1598,6 +1617,7 @@
   window.HP_COS_UPLOAD = {
     resolveConfig: resolveConfig,
     createUpload: createUpload,
+    publishedSlideId: publishedSlideId,
     buildPlan: buildPlan,
     putPart: putPart,
     contentLockName: contentLockName,

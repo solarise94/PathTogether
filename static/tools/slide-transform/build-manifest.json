@@ -9,7 +9,7 @@
   "artifacts": {
     "slide_transform_bg.wasm": "ab7c8cb5cc52b7e1900cbb361f322481f763cf65c42e2dafabd8a9a18a22368e",
     "slide_transform.js": "402643d9f9bd0407078a950ab6890986e24141f26e8f19e7d80c810554808d2f",
-    "runner.js": "90de75215db8a05c3024d998646e26c3c6a9a63006f099e83bdfb84d12ba6ce5",
+    "runner.js": "44d419d232f24b7a1ae7f0c192cb4043010b68e50157ede24400e7bec887a5bd",
     "engine.js": "99b2c927a93e501de894617fc1db8d0386c1bbe496457d12dcdac5f31cabf5ae",
     "worker.js": "7d5ad971d4719baa8b64d62e7a7333c05ec20cb9b58f23a8a45862dd6e1c03ed",
     "slide-transform": "4b0d6c2776a5dac1c054d285155dc2d2d78560e46ff1cfee18b10196fae15ded"

@@ -48,7 +48,7 @@
     "upload.cos.stage.viewable": { zh: "服务器正在处理…", en: "Server processing…" },
     "upload.cos.queue": { zh: "第 {n} 位", en: "position {n}" },
     "upload.cos.cancel": { zh: "取消", en: "Cancel" },
-    "upload.cos.cancelled": { zh: "已取消", en: "Cancelled" },
+    "upload.cos.cancelled": { zh: "已取消上传", en: "Upload cancelled" },
     "upload.cos.retry": { zh: "重试", en: "Retry" },
     "upload.cos.recheck": { zh: "重新检查状态", en: "Re-check status" },
     "upload.cos.resume_hint": { zh: "上传未完成；重新选择同名文件可续传", en: "Upload unfinished; re-select the same file to resume" },
@@ -181,6 +181,17 @@
     "upload.inline.err.part": { zh: "部分分块上传失败：点「继续上传」续传（已确认分块会跳过）", en: "Some parts failed to upload: click 'Continue upload' to resume (confirmed parts are skipped)" },
     "upload.inline.err.needs.convert": { zh: "该格式需先在本机转换后上传", en: "This format must be converted on this machine before uploading" },
     "upload.inline.disk.confirm": { zh: "继续（我已确认）", en: "Continue (I understand)" },
+    "upload.inline.action.reupload": { zh: "重新上传", en: "Upload again" },
+    "upload.inline.action.openSlide": { zh: "打开切片", en: "Open slide" },
+    "upload.inline.action.collapse": { zh: "收起记录", en: "Hide record" },
+    "upload.inline.action.unhide": { zh: "移回列表", en: "Show in list" },
+    "upload.inline.collapsed.show": { zh: "已收起 {n} 条本地记录 · 展开", en: "Hidden local records ({n}) · Show" },
+    "upload.inline.collapsed.hide": { zh: "已收起 {n} 条本地记录 · 收起", en: "Hidden local records ({n}) · Hide" },
+    "upload.inline.discard.failed": { zh: "未能删除本地产物，请重试", en: "Could not delete local files. Try again." },
+    "upload.inline.discard.busy": { zh: "上传仍在进行，请稍后再删除", en: "An upload is still active. Try deleting later." },
+    "upload.inline.discard.pending": { zh: "本地产物暂未删除，下次启动时会重试", en: "Local files could not be removed yet. Cleanup will retry on next startup." },
+    "upload.inline.discard.abandon": { zh: "这条上传尚未完成。放弃续传并删除本地产物？", en: "This upload is incomplete. Stop resuming it and delete the local files?" },
+    "upload.inline.discard.working": { zh: "正在删除本地产物…", en: "Deleting local files…" },
     "upload.inline.action.continue": { zh: "继续", en: "Continue" },
     "upload.inline.action.continueUpload": { zh: "继续上传", en: "Continue upload" },
     "upload.inline.action.reselect": { zh: "重新选择文件", en: "Re-select file" },
@@ -12165,7 +12176,7 @@
   // =========================================================================
 
   //: 运行器动态 import 的 URL（唯一常量；生产/测试共用）
-  var RUNNER_URL = "/static/tools/slide-transform/runner.js";
+  var RUNNER_URL = "/static/tools/slide-transform/runner.js?v=20261214a";
   var inlineRunner = null;        // SlideToolsRunner 实例（懒创建）
   var inlineEngine = null;        // engine.js 命名空间（懒 import）
   var inlineOrch = null;          // 面板编排器
@@ -12249,7 +12260,7 @@
       return Promise.resolve(null);
     }
     var runnerUrl = inlineImportNonce
-      ? RUNNER_URL + "?retry=" + inlineImportNonce : RUNNER_URL;
+      ? RUNNER_URL + "&retry=" + inlineImportNonce : RUNNER_URL;
     inlineInitFailure = null;
     inlineInitP = Promise.all([
       import(runnerUrl),
@@ -12285,6 +12296,10 @@
             refreshImportTasksLocalOnly();
           },
           remove: inlineRowRemove,
+          restored: restoreCollapsedRows,
+          confirmAbandon: function () {
+            return window.confirm(tt("upload.inline.discard.abandon"));
+          },
         },
         account: function () { return String(currentUserId || ""); },
         // 独立复核 #3/#5：身份就绪信号——恢复行的归属分类等它（未知身份
@@ -12399,6 +12414,90 @@
   // ---------- 行渲染（复用 makeUploadRow 的四段 + 按钮组） ----------
 
   var inlineRowEls = {};   // entry.id -> {row, note, btnHost, kinds}
+
+  // 仅保存可恢复的本地任务 ID。无 jobId 的拒绝/直传行仅在本页收起。
+  var COLLAPSED_UPLOADS_KEY = "pt.upload.collapsed.v1";
+  var collapsedGroup = null;
+  var collapsedToggle = null;
+
+  function readCollapsedJobs() {
+    try {
+      var ids = JSON.parse(window.localStorage.getItem(COLLAPSED_UPLOADS_KEY) || "[]");
+      if (Array.isArray(ids)) return new Set(ids);
+    } catch (err) { /* 禁用存储时仍可在本页收起 */ }
+    return new Set();
+  }
+
+  function saveCollapsedJobs(ids) {
+    try {
+      if (ids.size) window.localStorage.setItem(COLLAPSED_UPLOADS_KEY, JSON.stringify(Array.from(ids)));
+      else window.localStorage.removeItem(COLLAPSED_UPLOADS_KEY);
+    } catch (err) { /* 同上 */ }
+  }
+
+  function syncCollapsedSummary() {
+    if (!collapsedGroup) return;
+    var count = collapsedGroup.children.length;
+    if (!count) {
+      collapsedGroup.parentNode.removeChild(collapsedGroup);
+      collapsedToggle.parentNode.removeChild(collapsedToggle);
+      collapsedGroup = collapsedToggle = null;
+      return;
+    }
+    collapsedToggle.setAttribute("aria-expanded", String(!collapsedGroup.hidden));
+    collapsedToggle.textContent = tt(collapsedGroup.hidden
+      ? "upload.inline.collapsed.show" : "upload.inline.collapsed.hide", { n: count });
+  }
+
+  function setRowCollapsed(entry, collapsed, restoring) {
+    var rec = inlineRowEls[entry.id];
+    var list = els.uploadProgressList;
+    if (!rec || !list || !!entry.collapsed === collapsed) return;
+    if (collapsed && !window.HP_INLINE_CONVERT.isTerminal(entry.state)) return;
+    if (collapsed && !collapsedGroup) {
+      // 两个节点都放在唯一的队列容器内，抽屉开关时随队列一起移动。
+      collapsedToggle = document.createElement("button");
+      collapsedToggle.type = "button";
+      collapsedToggle.className = "upload-item-btn upload-collapsed-toggle";
+      collapsedGroup = document.createElement("div");
+      collapsedGroup.id = "upload-collapsed-rows";
+      collapsedToggle.setAttribute("aria-controls", collapsedGroup.id);
+      collapsedToggle.addEventListener("click", function () {
+        collapsedGroup.hidden = !collapsedGroup.hidden;
+        syncCollapsedSummary();
+      });
+      list.appendChild(collapsedToggle);
+      list.appendChild(collapsedGroup);
+    }
+    entry.collapsed = collapsed;
+    if (collapsed) collapsedGroup.hidden = true;
+    (collapsed ? collapsedGroup : list).appendChild(rec.row._row);
+    syncCollapsedSummary();
+    if (entry.jobId && !restoring) {
+      var ids = readCollapsedJobs();
+      if (collapsed) ids.add(entry.jobId);
+      else ids.delete(entry.jobId);
+      saveCollapsedJobs(ids);
+    }
+  }
+
+  // 完整列举成功后才清理失效标记，避免逐行恢复期间误删后续记录。
+  function restoreCollapsedRows(jobs) {
+    var ids = readCollapsedJobs();
+    if (!ids.size) return;
+    var present = new Set(jobs.map(function (job) { return job.id; }));
+    ids.forEach(function (id) { if (!present.has(id)) ids.delete(id); });
+    inlineOrch.list().forEach(function (entry) {
+      if (!ids.has(entry.jobId)) return;
+      if (window.HP_INLINE_CONVERT.isTerminal(entry.state)) {
+        setRowCollapsed(entry, true, true);
+        inlineRowButtons(entry);
+      } else {
+        ids.delete(entry.jobId);
+      }
+    });
+    saveCollapsedJobs(ids);
+  }
 
   function inlineRowRender(entry) {
     if (!entry || inlineRowEls[entry.id]) return;
@@ -12531,14 +12630,25 @@
       rec.row._row.parentNode.removeChild(rec.row._row);
     }
     delete inlineRowEls[entry.id];
+    if (entry.jobId) {
+      var ids = readCollapsedJobs();
+      if (ids.delete(entry.jobId)) saveCollapsedJobs(ids);
+    }
+    syncCollapsedSummary();
   }
 
   /// 终态 / 恢复态按钮（§6.3 的完整表；每种只挂一次，按 state 重算）
   function inlineRowButtons(entry) {
     var rec = inlineRowEls[entry.id];
     if (!rec || !rec.btnHost || !rec.btnHost.appendChild) return;
-    var st = entry.state;
-    var kinds = inlineButtonKinds(entry);
+    if (entry.collapsed && !window.HP_INLINE_CONVERT.isTerminal(entry.state)) {
+      setRowCollapsed(entry, false);
+    }
+    if (entry.state === "upload_queued" || entry.state === "convert_queued" || entry.state === "done") {
+      if (rec.row._row.classList) rec.row._row.classList.remove("upload-item-error");
+      if (rec.row._bar.classList) rec.row._bar.classList.remove("upload-item-bar-error");
+    }
+    var kinds = entry.discarding ? ["discarding"] : inlineButtonKinds(entry);
     var key = kinds.join("|");
     if (rec.renderedFor === key) return;
     rec.renderedFor = key;
@@ -12572,6 +12682,9 @@
       // 用 accent 实底，与 .btn.primary 同语义；其余保持白底描边
       b.className = kind === "chooseFolder" || kind === "companionUse"
         ? "upload-item-btn is-primary" : "upload-item-btn";
+      if (kind === "discard") b.className += " upload-discard";
+      if (kind === "collapse" || kind === "unhide") b.className += " upload-collapse";
+      if (kind === "discarding") b.disabled = true;
       var label = inlineButtonLabel(kind, entry);
       b.textContent = label;
       b.addEventListener("click", function (e) {
@@ -12601,10 +12714,10 @@
     if (st === "convert_queued" || st === "requeue_convert") {
       if (entry.viaRestore) out.push("continue");
     }
-    if (st === "upload_queued" && entry.viaRestore) out.push("continueUpload");
+    if (st === "upload_queued" && entry.viaRestore && entry.parked !== false) out.push("continueUpload");
     // 等上传槽的普通行（另一标签正持有跨标签槽）：给取消入口——否则该行
     // 只能靠关闭页面终止（设计 §5 的「排队等待」必须有出路）。
-    if (st === "upload_queued" && !entry.viaRestore) out.push("cancel");
+    if (st === "upload_queued" && (!entry.viaRestore || entry.parked === false)) out.push("cancel");
     if (st === "need_disk_confirm") out.push("confirmDisk", "cancel");
     // 归属不符（独立复核 #2）：只有显式改绑（工具页 chooseAccountAction
     // 的 'separate' 同语义）与删除本地产物——绝无「继续」。
@@ -12638,8 +12751,9 @@
       } else {
         out.push("support", "saveLocal");
       }
-      if (entry.jobId) out.push("discard");
     }
+    if (st === "done" && entry.slideId) out.push("openSlide");
+    if (st === "cancelled" && entry.jobId && entry.artifactReady) out.push("reupload");
     if (st === "upload_failed") {
       // P2 问题 2（复核 2026-10-20）：恢复动作按**失败类型 + 实际服务器任务**
       // 决定（uploadRecoveryKinds 是唯一权威表）——分块/网络失败给同任务
@@ -12653,20 +12767,18 @@
         if (out.indexOf(k) < 0) out.push(k);
       });
     }
-    // 终态（含 `done`——`isTerminal` 已把它计入）：本地产物仍在 OPFS，这是
-    // 唯一的清理入口（§6.3）。**不得**再单列 `done` 分支——那会把
-    // 「删除本地产物」重复渲染两次（同 kinds 序列里出现两个 discard；
-    // `done` 既属终态集又被单列，实测行上出现两个同名按钮）。文案已由
-    // `inlineButtonLabel` 按 `uploadState==='published'` 区分「已上传的
-    // 平台切片不受影响」。
-    if (window.HP_INLINE_CONVERT && window.HP_INLINE_CONVERT.isTerminal(st) &&
-        out.indexOf("discard") < 0) {
+    if (window.HP_INLINE_CONVERT && window.HP_INLINE_CONVERT.isTerminal(st)) {
+      out.push(entry.collapsed ? "unhide" : "collapse");
       if (entry.jobId) out.push("discard");
     }
     return out;
   }
 
   function inlineButtonLabel(kind, entry) {
+    if (kind === "openSlide") return tt("upload.inline.action.openSlide");
+    if (kind === "collapse") return tt("upload.inline.action.collapse");
+    if (kind === "unhide") return tt("upload.inline.action.unhide");
+    if (kind === "discarding") return tt("upload.inline.discard.working");
     if (kind === "chooseFolder") {
       // MRXS 协助行：按钮点名切片（「选择「病例A」文件夹」）；旧的
       // need_bundle 行 / 整包兜底保持通用文案
@@ -12705,7 +12817,16 @@
   }
 
   function inlineAction(entry, kind) {
-    if (!inlineOrch) return;
+    if (!inlineOrch || entry.discarding) return;
+    if (kind === "openSlide") {
+      if (entry.state === "done" && entry.slideId) openSlide(entry.slideId);
+      return;
+    }
+    if (kind === "collapse" || kind === "unhide") {
+      setRowCollapsed(entry, kind === "collapse");
+      inlineRowButtons(entry);
+      return;
+    }
     if (kind === "chooseFolder") {
       if (entry && entry.companion) {
         // MRXS 协助行：目录选择器（startIn 定位）/ webkitdirectory 回退，
@@ -12809,6 +12930,7 @@
   /// 面板自己不做传输：把 source 交给共享引擎 createUpload，工作台侧的
   /// 记录适配与直传完全一致。
   function uploadEntryArtifact(entry, artifact) {
+    var attempt = entry._uploadAttempt;
     // 取消边界（独立复核 #3 问题 1）：编排器的取消（orch.cancel →
     // entry.cancelled）可能落在下面任何一个异步窗口里（身份等待、getJob
     // 读取、直传内容锁等待）。已取消的条目绝不新建 ingestion——各入口就
@@ -12896,12 +13018,12 @@
     // runUpload 入口已查过一次，这里是真正 POST 前的最后一道闸。
     return authInfoReady().then(function () {
       // 取消边界：身份等待期间被取消 → 不读记录、不建引擎
-      if (entry.cancelled) return { cancelled: true };
+      if (entry.cancelled || entry._uploadAttempt !== attempt) return { cancelled: true };
       return inlineRunner.getJob(entry.jobId).then(function (job) {
         // 取消边界：这次 getJob 读取挂起期间被取消 → 绝不 createEntryUpload
         // （那会新建/续传 ingestion，行却已是「已取消」）；取消早返回值交回
         // 编排器 completeUpload 收口。
-        if (entry.cancelled) return { cancelled: true };
+        if (entry.cancelled || entry._uploadAttempt !== attempt) return { cancelled: true };
         // 现读身份放在读取**之后**（getJob 可能是慢操作）：归属比较与下面的
         // 冻结都按同一时刻的身份，身份中途刷新不会被旧的缓存值放行。
         var me = String(currentUserId || "");
@@ -12944,7 +13066,7 @@
         return createEntryUpload(entry, artifact, job, name, declaration, cfg);
       }, function () {
         // 取消边界：读取失败的回调同样不得在取消后新建 ingestion
-        if (entry.cancelled) return { cancelled: true };
+        if (entry.cancelled || entry._uploadAttempt !== attempt) return { cancelled: true };
         // 归属记录读不到 = 无从证明这条产物归谁——绝不按现读页面身份新建
         // ingestion（身份中途刷新时正好把别人的产物入库到新账号）。行停
         // upload_failed（「继续上传」可重试：重试重新读记录复核归属）。
@@ -13056,6 +13178,7 @@
   }
 
   function createEntryUpload(entry, artifact, job, name, declaration, cfg) {
+    var attempt = entry._uploadAttempt;
     // 取消边界：建引擎（随后 createUpload 的链上就是 POST /api/ingestions）
     // 前的最后一道闸。引擎句柄（entry._upload）在下一行同步挂上，此后编排
     // 器的取消经 e._upload.cancel() 停掉引擎内部一切在途/后续请求。
@@ -13093,7 +13216,8 @@
             if (!rec || !rec.job_id) return undefined;
             return inlineRunner.setJobUpload(entry.jobId, {
               ingestionId: rec.job_id, filename: name, size: artifact.size,
-              state: "uploading", confirmedParts: rec.confirmed || [],
+              state: "uploading", slideId: null, error: null, errorDetail: null,
+              confirmedParts: rec.confirmed || [],
               partDigests: rec.digests || {},
               digestScheme: rec.digest_scheme || "",
               account: acct,   // 归属写入与 expected_account 同一账号
@@ -13111,7 +13235,7 @@
           remove: function (id) {
             return inlineRunner.setJobUpload(entry.jobId, {
               ingestionId: id, filename: name, size: artifact.size,
-              state: "cancelled",
+              state: "cancelled", slideId: null, error: null, errorDetail: null,
             });
           },
           readConfirmed: function (id) {
@@ -13132,12 +13256,13 @@
           },
         },
         account: acct,
-        resumeJobId: resumeIdFromRecord(job),
+        resumeJobId: entry._freshUpload ? null : resumeIdFromRecord(job),
         skipConfirm: true,
         confirmResume: function () { return true; },
         retryCompleteOnNetworkError: false,
         useResumeEndpoint: false,
         onEvent: function (ev) {
+          if (attempt !== entry._uploadAttempt) return;
           if (ev.type === "progress") {
             // 字节副文必须**先渲染**（key + 形参）再交给行：把裸键交给
             // inlineRowSetStage 会显示「已传输 {done} / {total}」占位
@@ -13163,6 +13288,7 @@
             var sv = cosStageView(ev.body);
             inlineRowSetStage(entry, sv.key, sv.frac, sv.note, sv.indeterminate);
           } else if (ev.type === "created") {
+            entry._freshUpload = false;
             entry.uploadJobId = ev.jobId;
           }
         },
@@ -17344,6 +17470,15 @@
   // 语言切换：重渲染当前可见的动态面板（动态文本走 t()，重渲染即换语言）。
   // 静态 [data-i18n] 节点由 i18n.js 的 applyLang 直接刷新，这里只处理 JS 渲染的部分。
   document.addEventListener("hp-lang-change", function () {
+    syncCollapsedSummary();
+    if (inlineOrch) inlineOrch.list().forEach(function (entry) {
+      var rec = inlineRowEls[entry.id];
+      if (!rec || !window.HP_INLINE_CONVERT.isTerminal(entry.state)) return;
+      rec.renderedFor = null;
+      inlineRowButtons(entry);
+      var stage = entry.stage;
+      if (stage) inlineRowSetStage(entry, stage.key, stage.frac, stage.note, stage.indeterminate);
+    });
     try {
       // 文件夹浏览器 / 分享列表（只要数据已加载就重渲）
       renderFolderBrowser();

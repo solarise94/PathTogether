@@ -227,8 +227,6 @@ def _validate_rect_geometry(geom):
     """
     x = _int_px(geom.get("x"), "x")
     y = _int_px(geom.get("y"), "y")
-    if x < 0 or y < 0:
-        raise ValueError("坐标需 ≥0")
 
     w_raw = geom.get("w")
     h_raw = geom.get("h")
@@ -383,16 +381,25 @@ def _effective_rect_geometry(existing, patch=None):
     return out
 
 
-def _validate_rect_bounds(x, y, w, h, slide_w, slide_h):
+def _validate_rect_bounds(x, y, w, h, slide_w, slide_h,
+                          allow_partial_oob=False):
     """真实切片 level-0 边界校验（§6.2/§6.3-4）。返回 None 或错误 message。
 
-    slide_w/slide_h 为 None（尺寸不可读）时不做包含校验（降级语义与
-    app.py 既有 _validate_annotation_rect 一致）；有限性/范围恒定校验。
+    - ``allow_partial_oob=False``（默认，严格图内）：要求 x>=0, y>=0 且
+      x+w<=slide_w, y+h<=slide_h（AI 标注与旧调用默认不误放宽）；
+    - ``allow_partial_oob=True``（人工矩形允许部分超框）：允许负坐标及
+      右/下边超出切片边界，但要求与切片存在至少 1×1 像素的有效交集
+      （max(0, x) < min(slide_w, x + w) 且 max(0, y) < min(slide_h, y + h)）；
+      完全脱离切片时拒绝。
+
+    slide_w/slide_h 为 None（尺寸不可读）时不做切片边界包含/交集校验
+    （降级语义与 app.py 既有 _validate_annotation_rect 一致）；有限性与
+    单边范围 1..RECT_MAX_SIDE_PX 恒定校验。
     """
     if not (_is_finite_num(x) and _is_finite_num(y)
             and _is_finite_num(w) and _is_finite_num(h)):
         return "x/y/w/h 需为有限数值"
-    if x < 0 or y < 0:
+    if not allow_partial_oob and (x < 0 or y < 0):
         return "坐标需 ≥0（x=%s, y=%s）" % (x, y)
     if w < 1 or h < 1 or w > RECT_MAX_SIDE_PX or h > RECT_MAX_SIDE_PX:
         return ("w/h 需在 1~%d 之间（当前 %s×%s）" % (RECT_MAX_SIDE_PX, w, h))
@@ -400,6 +407,16 @@ def _validate_rect_bounds(x, y, w, h, slide_w, slide_h):
     # 单边上限 + 切片边界约束；导出预算由 crop_guard 在 crop 请求时强制。
     if slide_w is None or slide_h is None:
         return None
+    if allow_partial_oob:
+        ix0 = max(0, x)
+        iy0 = max(0, y)
+        ix1 = min(slide_w, x + w)
+        iy1 = min(slide_h, y + h)
+        if ix0 < ix1 and iy0 < iy1:
+            return None
+        return ("标注矩形完全脱离切片区域（与切片无有效交集），已拒绝："
+                "切片 level-0 尺寸 %s×%s，提交 x=%s, y=%s, w=%s, h=%s。"
+                % (slide_w, slide_h, x, y, w, h))
     overshoot = {}
     if x + w > slide_w:
         overshoot["right"] = x + w - slide_w

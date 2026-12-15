@@ -447,6 +447,10 @@ button {
   flex-shrink: 0;
 }
 .roi-summary[hidden] { display: none !important; }
+.roi-summary.roi-oob {
+  color: #8a4b00;
+  background: rgba(255, 193, 7, 0.22);
+}
 
 /* 标注选项 popover（标注名称（可选）迁入） */
 .anno-pop { display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
@@ -1643,6 +1647,11 @@ button {
   border-radius: 4px;
   white-space: nowrap;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+#roi-box.roi-oob .roi-label {
+  background: #FFF3CD;
+  color: #7a4200;
+  border: 1px solid rgba(180, 110, 0, 0.35);
 }
 
 /* =========================================================================

@@ -1070,11 +1070,12 @@ def _reject_preset_rect_mm(share, safe, w, h, declared_mm=None, path=None):
 
 
 def _reject_rect_out_of_bounds(safe, x, y, w, h, path=None):
-    """rect 写入的真实切片边界校验（§6.3-4，分享端路径入口）。None 或 message。
+    """rect 写入的真实切片边界校验（分享端人工路径：允许部分超框，需与切片有交集）。
 
     P2（缺口②）：path 显式给出时按解析后路径读（id_bundle 成员）。"""
     width, height, _mpp_x, _mpp_y = _slide_dims_and_mpp(safe, path=path)
-    return share_shared._validate_rect_bounds(x, y, w, h, width, height)
+    return share_shared._validate_rect_bounds(
+        x, y, w, h, width, height, allow_partial_oob=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -1769,8 +1770,6 @@ def _share_crop_impl(desc, token):
     h = _parse_int("h")
     if x is None or y is None:
         return jsonify(error="x/y 参数需为整数"), 400
-    if x < 0 or y < 0:
-        return jsonify(error="参数越界（0<=x,y）"), 400
     has_size = size is not None
     has_pair = w is not None or h is not None
     if has_size and has_pair:
@@ -1778,16 +1777,14 @@ def _share_crop_impl(desc, token):
     if has_pair:
         if w is None or h is None:
             return jsonify(error="w/h 参数需成对提供"), 400
-        if w < 1 or h < 1 or w > 40000 or h > 40000:
-            return jsonify(error="参数越界（0<=x,y，1<=w,h<=40000）"), 400
-        square = (w == h)
+        if w < 1 or h < 1 or w > share_shared.RECT_MAX_SIDE_PX or h > share_shared.RECT_MAX_SIDE_PX:
+            return jsonify(error="参数越界（1<=w,h<=%d）" % share_shared.RECT_MAX_SIDE_PX), 400
     else:
         if size is None:
             return jsonify(error="缺少 size 或 w/h 参数"), 400
-        if size <= 0 or size > 40000:
-            return jsonify(error="参数越界（0<=x,y，0<size<=40000）"), 400
+        if size <= 0 or size > share_shared.RECT_MAX_SIDE_PX:
+            return jsonify(error="参数越界（0<size<=%d）" % share_shared.RECT_MAX_SIDE_PX), 400
         w = h = size
-        square = True
 
     with slide_cache.borrow_pair(entry) as pair:
         # context 解析在解码前（§7.4）；失败 → 稳定 4xx/409
@@ -1801,28 +1798,23 @@ def _share_crop_impl(desc, token):
             return _render_error(e)
         osr = _region_view(pair, ctx, fp)
         width, height = osr.dimensions
-        if square:
-            # 旧 size 兼容正方形分支：clamp 到图像边界（独立保留，§6.2）
-            x2 = min(x, max(0, width - 1))
-            y2 = min(y, max(0, height - 1))
-            max_w = max(0, width - x2)
-            max_h = max(0, height - y2)
-            w2 = h2 = min(w, max_w, max_h)
-            if w2 <= 0:
-                return jsonify(error="裁剪区域超出图像边界"), 400
-        else:
-            # v2 矩形：不 clamp——输出尺寸精确等于合法 w/h，出界直接拒绝
-            if x + w > width or y + h > height:
-                return jsonify(error="裁剪区域超出图像边界（w/h 不做自动裁剪）"), 400
-            x2, y2, w2, h2 = x, y, w, h
-        # 像素硬闸：真实 w*h，任何解码前拒绝（docs §3.5 / §6.2）
+        # 允许负坐标与部分超框，但必须与切片存在有效交集；完全脱离切片拒绝 400。
+        # w/h 与旧 size 兼容分支统一按完整请求尺寸输出，超框部分补纯白底 RGB(255,255,255)。
+        ix0 = max(0, x)
+        iy0 = max(0, y)
+        ix1 = min(width, x + w)
+        iy1 = min(height, y + h)
+        if ix1 <= ix0 or iy1 <= iy0:
+            return jsonify(error="裁剪区域完全脱离图像边界（与切片无交集）"), 400
+        x2, y2, w2, h2 = x, y, w, h
+        # 像素硬闸：完整输出画布 w*h，任何解码前拒绝（防超大白底画布打爆内存）
         try:
             crop_guard.check_pixel_limit(w2, h2)
         except crop_guard.CropTooLargeError as e:
             return jsonify(error=str(e), code=e.code,
                            max_pixels=crop_guard.CROP_MAX_PIXELS), 413
         # 每分钟像素预算（按 share capability）+ 并发闸：read_region 前。
-        # 真实成本 = 像素量 × 启用通道数（§7.4）
+        # 真实成本 = 完整输出画布像素量 × 启用通道数（§7.4）
         n_channels = len(ctx.get("active_channels") or ()) if ctx else 1
         allowed, retry_after = crop_guard.admit_pixels(
             token, w2 * h2 * max(1, n_channels))
@@ -1836,7 +1828,8 @@ def _share_crop_impl(desc, token):
             return jsonify(error="crop 并发已达上限，请稍后重试",
                            code="crop_busy"), 429
         try:
-            region = osr.read_region((x2, y2), 0, (w2, h2)).convert("RGB")
+            region = crop_guard.read_white_padded_crop(
+                osr, x2, y2, w2, h2, width, height)
         finally:
             crop_guard.release_slot(slot)
 
@@ -1844,7 +1837,7 @@ def _share_crop_impl(desc, token):
     region.save(buf, format="PNG")
     buf.seek(0)
 
-    stem = Path(desc.original_filename or safe).stem
+    stem = Path(desc.original_filename or safe).stem or "slide"
     fp_suffix = ("_%s" % str(fp)[:8]) \
         if (_multichannel_enabled() and fp) else ""
     if w2 == h2:

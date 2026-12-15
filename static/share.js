@@ -649,6 +649,13 @@
   }
 
   // ---------- ROI 功能 ----------
+  var RECT_MAX_SIDE_PX = 40000;
+
+  function isRectOutOfBounds(r, W, H) {
+    if (!r || !(W > 0) || !(H > 0)) return false;
+    return r.x < 0 || r.y < 0 || r.x + r.w > W || r.y + r.h > H;
+  }
+
   function roiSide(sizeMm) {
     if (!state.mppX || state.mppX <= 0) return 0;
     return Math.round((sizeMm * 1000) / state.mppX);
@@ -703,12 +710,12 @@
         cx = imgPt.x; cy = imgPt.y;
       } catch (e) {}
     }
-    var x = clamp(cx - newSide / 2, 0, Math.max(0, W - newSide));
-    var y = clamp(cy - newSide / 2, 0, Math.max(0, H - newSide));
+    var x = clamp(Math.round(cx - newSide / 2), 1 - newSide, W - 1);
+    var y = clamp(Math.round(cy - newSide / 2), 1 - newSide, H - 1);
 
     state.roiMode = sizeMm;
-    state.roi.x = Math.round(x);
-    state.roi.y = Math.round(y);
+    state.roi.x = x;
+    state.roi.y = y;
     state.roi.side = newSide;
 
     createRoiBox();
@@ -798,12 +805,26 @@
     viewer.container.appendChild(roiBox);
   }
 
+  function updateRoiBoxLabel() {
+    if (!roiBox || !state.slide) return;
+    var r = state.roi;
+    if (r.side <= 0) return;
+    var oob = isRectOutOfBounds(
+      { x: r.x, y: r.y, w: r.side, h: r.side }, state.slide.width, state.slide.height
+    );
+    var label = roiBox.querySelector(".roi-label");
+    if (label) {
+      label.textContent = state.roiMode + "mm × " + state.roiMode + "mm" +
+        (oob ? " · " + t("roi.oob.hint") : "");
+    }
+    if (roiBox.classList) roiBox.classList.toggle("roi-oob", oob);
+  }
+
   function updateRoiOverlay() {
     if (!roiBox || !state.slide) return;
     var r = state.roi;
     if (r.side <= 0) return;
-    var label = roiBox.querySelector(".roi-label");
-    if (label) label.textContent = state.roiMode + "mm × " + state.roiMode + "mm";
+    updateRoiBoxLabel();
 
     var rect = viewer.viewport.imageToViewportRectangle(r.x, r.y, r.side, r.side);
     var existing = viewer.getOverlayById(roiBox);
@@ -871,14 +892,16 @@
     var grabX = dragInfo.startImg.x - dragInfo.startRoiX;
     var grabY = dragInfo.startImg.y - dragInfo.startRoiY;
     var W = state.slide.width, H = state.slide.height, side = state.roi.side;
-    var nx = clamp(Math.round(curImg.x - grabX), 0, Math.max(0, W - side));
-    var ny = clamp(Math.round(curImg.y - grabY), 0, Math.max(0, H - side));
+    var nx = clamp(Math.round(curImg.x - grabX), 1 - side, W - 1);
+    var ny = clamp(Math.round(curImg.y - grabY), 1 - side, H - 1);
     state.roi.x = nx; state.roi.y = ny;
     viewer.updateOverlay(
       roiBox,
       viewer.viewport.imageToViewportRectangle(nx, ny, side, side),
       OpenSeadragon.Placement.TOP_LEFT
     );
+    updateRoiBoxLabel();
+    updateAnnoToolbarPos();
   }
 
   function onRoiPointerUp(e) {
@@ -890,6 +913,7 @@
     roiBox.removeEventListener("pointerup", onRoiPointerUp);
     roiBox.removeEventListener("pointercancel", onRoiPointerCancel);
     dragInfo = null;
+    updateRoiOverlay();
     viewer.setMouseNavEnabled(true);
   }
 
@@ -913,6 +937,8 @@
           OpenSeadragon.Placement.TOP_LEFT
         );
       } catch (err) {}
+      updateRoiBoxLabel();
+      updateAnnoToolbarPos();
     }
     viewer.setMouseNavEnabled(true);
   }
@@ -978,7 +1004,7 @@
     var multi = !!token;
     var url = shareRestBase(state.slide.id || name) +
       "/crop?x=" + Math.round(r.x) + "&y=" + Math.round(r.y) +
-      "&size=" + Math.round(r.side) +
+      "&w=" + Math.round(r.side) + "&h=" + Math.round(r.side) +
       (multi ? "&render=" + encodeURIComponent(token) : "");
     var fp8 = ((state.channelCtrl && state.channelCtrl.getFingerprint()) || "").slice(0, 8);
 
@@ -1035,10 +1061,10 @@
       var W = state.slide.width, H = state.slide.height;
       var cx = state.roi.x + state.roi.side / 2;
       var cy = state.roi.y + state.roi.side / 2;
-      var x = clamp(cx - newSide / 2, 0, Math.max(0, W - newSide));
-      var y = clamp(cy - newSide / 2, 0, Math.max(0, H - newSide));
-      state.roi.x = Math.round(x);
-      state.roi.y = Math.round(y);
+      var x = clamp(Math.round(cx - newSide / 2), 1 - newSide, W - 1);
+      var y = clamp(Math.round(cy - newSide / 2), 1 - newSide, H - 1);
+      state.roi.x = x;
+      state.roi.y = y;
       state.roi.side = newSide;
       updateRoiOverlay();
     }
@@ -1196,8 +1222,13 @@
     if (typ === "rect") {
       var bbox = drawRectQuad(it, color, selected);
       if (lbl && bbox) {
-        drawLabel(it.label, bbox.x, bbox.y,
-          (it.size_mm > 0 && rectItemW(it) === rectItemH(it)) ? (it.size_mm + "mm") : "");
+        var szTxt = (it.size_mm > 0 && rectItemW(it) === rectItemH(it)) ? (it.size_mm + "mm") : "";
+        if (selected && state.slide &&
+            isRectOutOfBounds({ x: it.x, y: it.y, w: rectItemW(it), h: rectItemH(it) },
+                              state.slide.width, state.slide.height)) {
+          szTxt = szTxt ? (szTxt + " · " + t("roi.oob.hint")) : t("roi.oob.hint");
+        }
+        drawLabel(it.label, bbox.x, bbox.y, szTxt);
       }
     } else if (typ === "arrow") {
       drawArrow(it.x1, it.y1, it.x2, it.y2, hlStroke || color.stroke, lbl);
@@ -1744,11 +1775,11 @@
     var typ = it.type || "rect";
     var g = {};
     if (typ === "rect") {
-      // 升级 C：成对 w/h 提交（v2 契约；正方形 side_px 兼容由服务端归一）
-      g.x = Math.max(0, Math.round(it.x));
-      g.y = Math.max(0, Math.round(it.y));
-      g.w = clamp(Math.round(rectItemW(it)), 1, 40000);
-      g.h = clamp(Math.round(rectItemH(it)), 1, 40000);
+      // 升级 C：成对 w/h 提交（v2 契约；允许负坐标，正方形 side_px 兼容由服务端归一）
+      g.x = Math.round(it.x);
+      g.y = Math.round(it.y);
+      g.w = clamp(Math.round(rectItemW(it)), 1, RECT_MAX_SIDE_PX);
+      g.h = clamp(Math.round(rectItemH(it)), 1, RECT_MAX_SIDE_PX);
     } else if (typ === "arrow") {
       g.x1 = Math.max(0, Math.round(it.x1));
       g.y1 = Math.max(0, Math.round(it.y1));
@@ -2278,7 +2309,7 @@
     var x = clamp(bb.x, 8, Math.max(8, vw - tw - 8));
     var y = bb.y - th - 8;
     if (y < 8) y = bb.y + bb.h + 8;
-    if (y + th > vh - 8) y = clamp(bb.y + 8, 8, Math.max(8, vh - th - 8));
+    if (y + th > vh - 8 || y < 8) y = clamp(bb.y + 8, 8, Math.max(8, vh - th - 8));
     annoToolbarEl.style.left = Math.round(x) + "px";
     annoToolbarEl.style.top = Math.round(y) + "px";
   }
@@ -2516,10 +2547,10 @@
     if (typ === "rect") {
       if (d.handle === "move") {
         var Ws = state.slide.width, Hs = state.slide.height;
-        it.x = clamp(Math.round(s.x + dx), 0, Math.max(0, Ws - s.w));
-        it.y = clamp(Math.round(s.y + dy), 0, Math.max(0, Hs - s.h));
+        it.x = clamp(Math.round(s.x + dx), 1 - s.w, Ws - 1);
+        it.y = clamp(Math.round(s.y + dy), 1 - s.h, Hs - 1);
       } else {
-        // 升级 C：角改双轴、边改单轴（不重新正方形化）
+        // 升级 C：角改双轴、边改单轴（允许部分超框，保交集夹取）
         var moveL = d.handle.indexOf("l") >= 0;
         var moveR = d.handle.indexOf("r") >= 0;
         var moveT = d.handle.indexOf("t") >= 0;
@@ -2531,13 +2562,11 @@
         var y0 = (moveT || moveB) ? anchorY : s.y;
         var y1 = (moveT || moveB) ? cur.y : s.y + s.h;
         var W2 = state.slide.width, H2 = state.slide.height;
-        if ([x0, y0, x1, y1].every(isFinite)) {
-          var nxx = Math.max(0, Math.round(Math.min(x0, x1)));
-          var nyy = Math.max(0, Math.round(Math.min(y0, y1)));
-          var nw = Math.min(Math.max(Math.round(Math.abs(x1 - x0)), 1), 40000);
-          var nh = Math.min(Math.max(Math.round(Math.abs(y1 - y0)), 1), 40000);
-          nxx = Math.min(nxx, Math.max(0, W2 - nw));
-          nyy = Math.min(nyy, Math.max(0, H2 - nh));
+        if ([x0, y0, x1, y1].every(isFinite) && W2 > 0 && H2 > 0) {
+          var nw = clamp(Math.round(Math.abs(x1 - x0)), 1, RECT_MAX_SIDE_PX);
+          var nh = clamp(Math.round(Math.abs(y1 - y0)), 1, RECT_MAX_SIDE_PX);
+          var nxx = clamp(Math.round(Math.min(x0, x1)), 1 - nw, W2 - 1);
+          var nyy = clamp(Math.round(Math.min(y0, y1)), 1 - nh, H2 - 1);
           it.x = nxx; it.y = nyy; it.w = nw; it.h = nh;
         }
       }
@@ -3190,6 +3219,7 @@
   // 语言切换：重渲染选区面板（动态文本走 t()，重渲染即换语言）
   document.addEventListener("hp-lang-change", function () {
     try {
+      updateRoiBoxLabel();
       if (currentRois && currentRois.length >= 0) renderRoiPanel(currentRois);
     } catch (e) {}
   });
@@ -3204,6 +3234,9 @@
     saveAnnotation: saveAnnotation,
     commitEdit: commitEdit,
     deleteRoi: deleteRoi,
+    exportCrop: exportCrop,
+    buildEditGeom: buildEditGeom,
+    setMpp: setMpp,
     // Wave 3（普通图片兼容）：无物理标尺语义入口
     toggleRoi: toggleRoi,
     syncRoiScaleAvailability: syncRoiScaleAvailability,

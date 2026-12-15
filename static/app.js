@@ -3347,22 +3347,43 @@
     return wx.toFixed(1) + " × " + hy.toFixed(1) + " μm";
   }
 
-  // 矩形几何归一（§6.2）：负方向归一、整数、边界约束
-  // x>=0,y>=0,w>=1,h>=1,x+w<=W,y+h<=H。非法输入（NaN/Infinity/负值）返回 null。
-  // 不做 w*h 面积闸：创建/编辑必须保留用户真实几何，不得静默缩放或截停；
-  // 超预算只在导出/裁剪时由服务端 crop_guard 明确报错。
+  // 矩形是否部分超出切片边界（允许超框但导出补白底）
+  function isRectOutOfBounds(r, W, H) {
+    if (!r || !(W > 0) || !(H > 0)) return false;
+    return r.x < 0 || r.y < 0 || r.x + r.w > W || r.y + r.h > H;
+  }
+
+  // 矩形与切片 [0, W)×[0, H) 的整数像素交集；无交集返回 null
+  function intersectRectWithSlide(r, W, H) {
+    if (!r || !(W > 0) || !(H > 0)) return null;
+    var x = Math.round(Number(r.x)), y = Math.round(Number(r.y));
+    var w = Math.round(Number(r.w)), h = Math.round(Number(r.h));
+    if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return null;
+    var x0 = Math.max(0, x);
+    var y0 = Math.max(0, y);
+    var x1 = Math.min(Math.round(W), x + w);
+    var y1 = Math.min(Math.round(H), y + h);
+    var iw = x1 - x0, ih = y1 - y0;
+    if (iw <= 0 || ih <= 0) return null;
+    return { x: x0, y: y0, w: iw, h: ih };
+  }
+
+  // 矩形几何归一（§6.2 + 超框支持）：负方向归一、整数、单边 1..RECT_MAX_SIDE_PX，
+  // 允许部分超出切片四边，但按「保交集夹取」保证至少与切片有 1×1 像素交集。
+  // 不做 w*h 面积闸：超预算只在导出/裁剪时由服务端 crop_guard 明确报错。
   function normalizeRect(x0, y0, x1, y1) {
     var W = state.slide.width, H = state.slide.height;
     if (![x0, y0, x1, y1].every(isFinite)) return null;
-    var x = Math.max(0, Math.round(Math.min(x0, x1)));
-    var y = Math.max(0, Math.round(Math.min(y0, y1)));
+    if (!(W > 0) || !(H > 0)) return null;
+    var x = Math.round(Math.min(x0, x1));
+    var y = Math.round(Math.min(y0, y1));
     var w = Math.round(Math.abs(x1 - x0));
     var h = Math.round(Math.abs(y1 - y0));
     w = Math.min(Math.max(w, 1), RECT_MAX_SIDE_PX);
     h = Math.min(Math.max(h, 1), RECT_MAX_SIDE_PX);
-    x = Math.min(x, Math.max(0, W - w));
-    y = Math.min(y, Math.max(0, H - h));
-    if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > W || y + h > H) return null;
+    x = clamp(x, 1 - w, W - 1);
+    y = clamp(y, 1 - h, H - 1);
+    if (!intersectRectWithSlide({ x: x, y: y, w: w, h: h }, W, H)) return null;
     return { x: x, y: y, w: w, h: h };
   }
 
@@ -3379,12 +3400,14 @@
     return { w: wPx, h: Math.max(1, Math.round(wPx / ratio)) };
   }
 
-  // 在给定中心放置 w×h（clamp 到切片内，保大小移到边缘）
+  // 在给定中心放置 w×h（允许超框自然跨出两边；用保交集夹取防止拖离切片）
   function placeRectAtCenter(cx, cy, w, h) {
     var W = state.slide.width, H = state.slide.height;
-    var x = clamp(Math.round(cx - w / 2), 0, Math.max(0, W - w));
-    var y = clamp(Math.round(cy - h / 2), 0, Math.max(0, H - h));
-    state.roi.x = x; state.roi.y = y; state.roi.w = w; state.roi.h = h;
+    var nw = clamp(Math.round(w), 1, RECT_MAX_SIDE_PX);
+    var nh = clamp(Math.round(h), 1, RECT_MAX_SIDE_PX);
+    var x = clamp(Math.round(cx - nw / 2), 1 - nw, W - 1);
+    var y = clamp(Math.round(cy - nh / 2), 1 - nh, H - 1);
+    state.roi.x = x; state.roi.y = y; state.roi.w = nw; state.roi.h = nh;
   }
 
   // 进入/退出矩形工具（与箭头/自由手绘互斥；完成/取消后恢复导航）
@@ -3488,7 +3511,11 @@
     }
     px = lockRatioAdjust(px.w, px.h);
     var W = state.slide.width, H = state.slide.height;
-    if (px.w > W || px.h > H) { toast(t("roi.input.invalid"), "error"); syncRoiSettings(); return; }
+    if (px.w < 1 || px.h < 1 || px.w > RECT_MAX_SIDE_PX || px.h > RECT_MAX_SIDE_PX) {
+      toast(t("roi.input.invalid"), "error");
+      syncRoiSettings();
+      return;
+    }
     var cx = state.roi.x + state.roi.w / 2;
     var cy = state.roi.y + state.roi.h / 2;
     if (!(state.roi.w > 0)) { cx = W / 2; cy = H / 2; }
@@ -3517,12 +3544,24 @@
     viewer.container.appendChild(roiBox);
   }
 
+  function updateRoiBoxLabel() {
+    if (!roiBox || !state.slide) return;
+    var r = state.roi;
+    if (!(r.w > 0) || !(r.h > 0)) return;
+    var oob = isRectOutOfBounds(r, state.slide.width, state.slide.height);
+    var label = roiBox.querySelector(".roi-label");
+    if (label) {
+      label.textContent = rectPhysicalText(r.w, r.h) +
+        (oob ? " · " + t("roi.oob.hint") : "");
+    }
+    if (roiBox.classList) roiBox.classList.toggle("roi-oob", oob);
+  }
+
   function updateRoiOverlay() {
     if (!roiBox || !state.slide) return;
     var r = state.roi;
     if (!(r.w > 0) || !(r.h > 0)) return;
-    var label = roiBox.querySelector(".roi-label");
-    if (label) label.textContent = rectPhysicalText(r.w, r.h);
+    updateRoiBoxLabel();
     var rect = viewer.viewport.imageToViewportRectangle(r.x, r.y, r.w, r.h);
     var existing = viewer.getOverlayById(roiBox);
     if (existing) {
@@ -3564,7 +3603,10 @@
   function updateRoiSummary() {
     if (!els.roiSummary) return;
     var s = rectSummaryText();
-    els.roiSummary.textContent = s;
+    var oob = !!(s && state.slide && isRectOutOfBounds(state.roi, state.slide.width, state.slide.height));
+    els.roiSummary.textContent = oob ? (s + " · " + t("roi.oob.short")) : s;
+    els.roiSummary.title = oob ? t("roi.oob.hint") : t("tb.rect.summary.title");
+    if (els.roiSummary.classList) els.roiSummary.classList.toggle("roi-oob", oob);
     els.roiSummary.hidden = !s;
   }
 
@@ -3671,11 +3713,11 @@
     var W = state.slide.width, H = state.slide.height;
     var nx = s.x, ny = s.y, nw = s.w, nh = s.h;
     if (handle === "move") {
-      // 平移：保大小，clamp 到边界（到边缘保留大小）
+      // 平移：保大小，允许部分超框，用保交集夹取防拖离切片
       var dx = Math.round(curImg.x - dragInfo.startImg.x);
       var dy = Math.round(curImg.y - dragInfo.startImg.y);
-      nx = clamp(s.x + dx, 0, Math.max(0, W - s.w));
-      ny = clamp(s.y + dy, 0, Math.max(0, H - s.h));
+      nx = clamp(s.x + dx, 1 - s.w, W - 1);
+      ny = clamp(s.y + dy, 1 - s.h, H - 1);
     } else {
       // 边/角：锚定对边/对角，跟随指针（负方向随后归一，§6.2）
       var anchorX = s.x + s.w, anchorY = s.y + s.h; // 默认锚右/下
@@ -3702,6 +3744,8 @@
       OpenSeadragon.Placement.TOP_LEFT
     );
     syncRoiSettings();
+    updateRoiBoxLabel();
+    updateRoiSummary();
   }
 
   function onRoiPointerUp(e) {
@@ -3830,7 +3874,7 @@
         return true;
       }
       px = lockRatioAdjust(px.w, px.h);
-      if (px.w > state.slide.width || px.h > state.slide.height) {
+      if (px.w < 1 || px.h < 1 || px.w > RECT_MAX_SIDE_PX || px.h > RECT_MAX_SIDE_PX) {
         toast(t("roi.input.invalid"), "error");
         viewer.setMouseNavEnabled(true);
         return true;
@@ -6937,6 +6981,11 @@
         // 有备注气泡时标签改画在框内左上，避免和框顶居中的 callout 叠在一起
         var hasNote = String(it.note || "").trim();
         var sizeTxt = rectItemSizeText(it);
+        if (selected && state.slide &&
+            isRectOutOfBounds({ x: it.x, y: it.y, w: rectItemW(it), h: rectItemH(it) },
+                              state.slide.width, state.slide.height)) {
+          sizeTxt = sizeTxt ? (sizeTxt + " · " + t("roi.oob.hint")) : t("roi.oob.hint");
+        }
         drawLabel(it.label, bbox.x, bbox.y, sizeTxt, null, !!hasNote);
       }
     } else if (typ === "arrow") {
@@ -7876,8 +7925,8 @@
       // 升级 C（§6.1）：四角改双轴、四边改单轴——不再 max(w,h) 正方形化。
       var W = state.slide.width, H = state.slide.height;
       if (d.handle === "move") {
-        it.x = clamp(Math.round(s.x + dx), 0, Math.max(0, W - s.w));
-        it.y = clamp(Math.round(s.y + dy), 0, Math.max(0, H - s.h));
+        it.x = clamp(Math.round(s.x + dx), 1 - s.w, W - 1);
+        it.y = clamp(Math.round(s.y + dy), 1 - s.h, H - 1);
       } else {
         var moveL = d.handle.indexOf("l") >= 0;
         var moveR = d.handle.indexOf("r") >= 0;
@@ -8591,7 +8640,7 @@
     var x = clamp(bb.x, 8, Math.max(8, vw - tw - 8));
     var y = bb.y - th - 8;
     if (y < 8) y = bb.y + bb.h + 8;                       // 上方放不下 → 下方
-    if (y + th > vh - 8) y = clamp(bb.y + 8, 8, Math.max(8, vh - th - 8)); // 仍放不下 → 对象内部
+    if (y + th > vh - 8 || y < 8) y = clamp(bb.y + 8, 8, Math.max(8, vh - th - 8)); // 仍放不下/超视口 → 视口内夹取
     annoToolbarEl.style.left = Math.round(x) + "px";
     annoToolbarEl.style.top = Math.round(y) + "px";
   }
@@ -8874,8 +8923,8 @@
     if (typ === "rect") {
       var W = state.slide.width, H = state.slide.height;
       var w = rectItemW(it), h = rectItemH(it);
-      it.x = clamp(Math.round(it.x + dx), 0, Math.max(0, W - w));
-      it.y = clamp(Math.round(it.y + dy), 0, Math.max(0, H - h));
+      it.x = clamp(Math.round(it.x + dx), 1 - w, W - 1);
+      it.y = clamp(Math.round(it.y + dy), 1 - h, H - 1);
     } else if (typ === "arrow") {
       it.x1 = Math.max(0, Math.round(it.x1 + dx));
       it.y1 = Math.max(0, Math.round(it.y1 + dy));
@@ -10083,8 +10132,8 @@
     var typ = it.type || "rect";
     var g = {};
     if (typ === "rect") {
-      g.x = Math.max(0, Math.round(it.x));
-      g.y = Math.max(0, Math.round(it.y));
+      g.x = Math.round(it.x);
+      g.y = Math.round(it.y);
       g.w = clamp(Math.round(rectItemW(it)), 1, RECT_MAX_SIDE_PX);
       g.h = clamp(Math.round(rectItemH(it)), 1, RECT_MAX_SIDE_PX);
     } else if (typ === "arrow") {
@@ -16969,6 +17018,15 @@
     if (!it) return null;
     var bbox = annoItemBbox(it);
     if (!bbox) return null;
+    var sw = state.slide ? Number(state.slide.width) : 0;
+    var sh = state.slide ? Number(state.slide.height) : 0;
+    if (sw > 0 && sh > 0) {
+      // 超框矩形加入 AI 对话时，冻结 bbox 自动裁剪为与切片的交集，保证服务端
+      // _verify_snapshot_context / _validate_ai_viewport 严格图内校验通过；
+      // 标注原始 geometry / note / label 保持完整。
+      bbox = intersectRectWithSlide(bbox, sw, sh);
+      if (!bbox) return null;
+    }
     var geom = null;
     try { geom = snapshotGeom(it); } catch (e) { geom = null; }
     return {
@@ -16993,20 +17051,24 @@
   }
 
   // 未保存候选框 → ROI 附件载荷（ROI 附件 2026-10-18）。点击「✨ 加入 AI
-  // 对话」的时刻冻结：level-0 bbox 取自当前草稿 state.roi（取整、必须为正），
-  // 切片身份（slide_id + name 快照）、倍率与 render context 同一刻取值。
-  // 绝不伪造 annotation_id/revision，也不悄悄落库——发送后由 PT 网关按
-  // kind=roi 白名单重建（只认 bbox/render_context，不查任何标注）。
+  // 对话」的时刻冻结：level-0 bbox 取自当前草稿 state.roi（超框时自动裁剪为
+  // 与切片的交集），切片身份（slide_id + name 快照）、倍率与 render context
+  // 同一刻取值。绝不伪造 annotation_id/revision，也不悄悄落库——发送后由 PT
+  // 网关按 kind=roi 白名单重建（只认 bbox/render_context，不查任何标注）。
   // 此后草稿继续移动/缩放、或保存成标记，都不影响已冻结的附件载荷
   // （冻结的是独立对象；保存后的标记要加入对话走 marker 入口重新冻结）。
-  // 无有效草稿（非矩形工具 / 宽高 ≤ 0 / 数值非法）→ null，调用方给明确提示。
+  // 无有效草稿（非矩形工具 / 宽高 ≤ 0 / 数值非法 / 与切片无交集）→ null。
   function freezeDraftAttachPayload() {
     if (!rectToolActive() || !(state.roi.w > 0) || !(state.roi.h > 0)) return null;
     var x = Math.round(Number(state.roi.x)), y = Math.round(Number(state.roi.y));
     var w = Math.round(Number(state.roi.w)), h = Math.round(Number(state.roi.h));
     if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h) ||
         w <= 0 || h <= 0) return null;
-    var bbox = { x: x, y: y, w: w, h: h };
+    var rawBbox = { x: x, y: y, w: w, h: h };
+    var sw = state.slide ? Number(state.slide.width) : 0;
+    var sh = state.slide ? Number(state.slide.height) : 0;
+    var bbox = (sw > 0 && sh > 0) ? intersectRectWithSlide(rawBbox, sw, sh) : rawBbox;
+    if (!bbox) return null;
     return {
       kind: "roi",
       slide_id: (state.slide && state.slide.id) || null,
@@ -17338,12 +17400,22 @@
       setMpp: setMpp,
       saveAnno: saveAnno,
       slideMetaTags: slideMetaTags,
+      buildEditGeom: buildEditGeom,
+      kbNudge: kbNudge,
+      freezeMarkerAttachPayload: freezeMarkerAttachPayload,
+      freezeDraftAttachPayload: freezeDraftAttachPayload,
+      isRectOutOfBounds: isRectOutOfBounds,
+      intersectRectWithSlide: intersectRectWithSlide,
     };
   }
 
   // 语言切换：重渲染当前可见的动态面板（动态文本走 t()，重渲染即换语言）。
   // 静态 [data-i18n] 节点由 i18n.js 的 applyLang 直接刷新，这里只处理 JS 渲染的部分。
   document.addEventListener("hp-lang-change", function () {
+    try {
+      updateRoiBoxLabel();
+      updateRoiSummary();
+    } catch (e) {}
     try {
       // 文件夹浏览器 / 分享列表（只要数据已加载就重渲）
       renderFolderBrowser();

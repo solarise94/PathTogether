@@ -179,3 +179,45 @@ def release_slot(slot, gate=None):
     g = _CONCURRENCY_GATE if gate is None else gate
     if slot is not None:
         g.release()
+
+
+def _to_rgb_white_bg(img):
+    """将解码区域转为 RGB；带 alpha 通道时先合成到纯白底，避免透明区变黑。"""
+    mode = getattr(img, "mode", None)
+    if mode == "RGB":
+        return img
+    if mode in ("RGBA", "LA", "PA"):
+        from PIL import Image
+        rgba = img if mode == "RGBA" else img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    return img.convert("RGB")
+
+
+def read_white_padded_crop(osr, x, y, w, h, slide_w, slide_h):
+    """按完整画布 (w, h) 裁剪导出；超框区域统一补纯白底 RGB(255,255,255)。
+
+    严禁把负坐标或越界尺寸直接传给 osr.read_region（OpenSlide 越界返回
+    透明 RGBA，直接 .convert("RGB") 会变成黑底且各驱动行为不一致）：
+      1. 仅用夹取后的图内交集 (ix0, iy0, iw, ih) 调用 read_region；
+      2. 无越界时直接转 RGB（带 alpha 先合成到白底）；
+      3. 存在超框时创建 (w, h) 纯白 RGB 画布，将交集区域粘贴到 (ix0 - x, iy0 - y)。
+    调用前须已通过交集校验与 crop_guard 完整 w*h 三道闸。
+    """
+    ix0 = max(0, int(x))
+    iy0 = max(0, int(y))
+    ix1 = min(int(slide_w), int(x) + int(w))
+    iy1 = min(int(slide_h), int(y) + int(h))
+    iw = ix1 - ix0
+    ih = iy1 - iy0
+    if iw <= 0 or ih <= 0:
+        raise ValueError("裁剪区域完全脱离图像边界（与切片无交集）")
+    raw = osr.read_region((ix0, iy0), 0, (iw, ih))
+    rgb = _to_rgb_white_bg(raw)
+    if ix0 == x and iy0 == y and iw == w and ih == h:
+        return rgb
+    from PIL import Image
+    canvas = Image.new("RGB", (int(w), int(h)), (255, 255, 255))
+    canvas.paste(rgb, (ix0 - int(x), iy0 - int(y)))
+    return canvas

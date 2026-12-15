@@ -3569,11 +3569,11 @@
     } else {
       var opts = { element: roiBox, location: rect,
                    placement: OpenSeadragon.Placement.TOP_LEFT };
-      if (state.rotation % 360 !== 0 && OpenSeadragon.OverlayRotationMode &&
-          OpenSeadragon.OverlayRotationMode.BOUNDING_BOX) {
-        opts.rotationMode = OpenSeadragon.OverlayRotationMode.BOUNDING_BOX;
-      }
       viewer.addOverlay(opts);
+    }
+    if (roiBox.parentNode && roiBox.parentNode.id === "overlay-wrapper-roi-box" &&
+        roiBox.parentNode.style) {
+      roiBox.parentNode.style.zIndex = "6";
     }
     syncRoiSettings();
     updateRoiSummary();
@@ -3678,21 +3678,65 @@
     try { el.releasePointerCapture(info.pointerId); } catch (err) {}
   }
 
+  function isViewportFlipped() {
+    if (!viewer || !viewer.viewport) return !!state.flipped;
+    if (typeof viewer.viewport.getFlip === "function") {
+      return !!viewer.viewport.getFlip();
+    }
+    if (typeof viewer.viewport.flipped === "boolean") {
+      return viewer.viewport.flipped;
+    }
+    return !!state.flipped;
+  }
+
+  function viewerContainerWidth(rect) {
+    if (viewer && viewer.viewport && typeof viewer.viewport.getContainerSize === "function") {
+      var sz = viewer.viewport.getContainerSize();
+      if (sz && isFinite(sz.x) && sz.x > 0) return sz.x;
+    }
+    if (rect && isFinite(rect.width) && rect.width > 0) return rect.width;
+    if (viewer && viewer.container && isFinite(viewer.container.clientWidth) && viewer.container.clientWidth > 0) {
+      return viewer.container.clientWidth;
+    }
+    return 0;
+  }
+
+  // OpenSeadragon 5.x 的 viewerElementToImageCoordinates 不自动处理水平镜像；
+  // 镜像态下与 OSD 内部 click/pan/overlay 同口径先做 vx = containerW - vx 再换算。
+  function clientToImageCoords(clientX, clientY) {
+    var rect = getViewerRect();
+    var vx = clientX - rect.left;
+    var vy = clientY - rect.top;
+    if (isViewportFlipped()) {
+      var cw = viewerContainerWidth(rect);
+      if (cw > 0) vx = cw - vx;
+    }
+    return viewer.viewport.viewerElementToImageCoordinates(
+      new OpenSeadragon.Point(vx, vy));
+  }
+
+  function swapHorizontalHandle(handle) {
+    if (!handle || handle === "move") return handle;
+    return handle.replace(/l|r/g, function (ch) { return ch === "l" ? "r" : "l"; });
+  }
+
   function onRoiPointerDown(e) {
     if (!state.slide) return;
     if (e.button !== 0) return; // 只有主键开启拖拽；右键/中键不启动（留给菜单/平移）
     if (dragInfo || rectDrawInfo) return; // 已有活动手势：其他指针不下场
     e.preventDefault(); e.stopPropagation();
+    var rawHandle = (function () {
+      var t = e.target;
+      return (t && t.dataset && t.dataset.handle) || "move";
+    })();
+    // OSD overlayPreserveContentDirection 在镜像下对 #roi-box 施加 scaleX(-1) 保持文字正向，
+    // 因此 roi-l 视觉上位于图像右边、roi-r 位于图像左边，拖动时对称映射回图像边。
+    var effHandle = isViewportFlipped() ? swapHorizontalHandle(rawHandle) : rawHandle;
     dragInfo = {
       pointerId: e.pointerId,
-      handle: (function () {
-        var t = e.target;
-        return (t && t.dataset && t.dataset.handle) || "move";
-      })(),
+      handle: effHandle,
       startRoi: { x: state.roi.x, y: state.roi.y, w: state.roi.w, h: state.roi.h },
-      startImg: viewer.viewport.viewerElementToImageCoordinates(
-        new OpenSeadragon.Point(e.clientX - getViewerRect().left,
-                                e.clientY - getViewerRect().top)),
+      startImg: clientToImageCoords(e.clientX, e.clientY),
     };
     viewer.setMouseNavEnabled(false);
     bindRectPointerSession(roiBox, dragInfo,
@@ -3705,9 +3749,7 @@
     // 立即按取消收尾，绝不继续用无按键的移动改写几何。
     if (!e.buttons) { onRoiPointerCancel(e); return; }
     e.preventDefault(); e.stopPropagation();
-    var rect = getViewerRect();
-    var curImg = viewer.viewport.viewerElementToImageCoordinates(
-      new OpenSeadragon.Point(e.clientX - rect.left, e.clientY - rect.top));
+    var curImg = clientToImageCoords(e.clientX, e.clientY);
     var s = dragInfo.startRoi;
     var handle = dragInfo.handle;
     var W = state.slide.width, H = state.slide.height;
@@ -3733,6 +3775,62 @@
       var x1 = moveL || moveR ? curImg.x : s.x + s.w;
       var y0 = moveT || moveB ? anchorY : s.y;
       var y1 = moveT || moveB ? curImg.y : s.y + s.h;
+      if (state.roiLockRatio && s.w > 0 && s.h > 0 && isFinite(curImg.x) && isFinite(curImg.y)) {
+        var ratio = s.w / s.h;
+        var hasX = moveL || moveR;
+        var hasY = moveT || moveB;
+        var lockedW, lockedH, dirX, dirY;
+        if (hasX && !hasY) {
+          // 拖左右边：按新宽度等比推高度，垂直方向保持中心不变
+          lockedW = clamp(Math.max(1, Math.round(Math.abs(curImg.x - anchorX))), 1, RECT_MAX_SIDE_PX);
+          lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+          if (lockedH === RECT_MAX_SIDE_PX) {
+            lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+          }
+          dirX = curImg.x >= anchorX ? 1 : -1;
+          x0 = anchorX;
+          x1 = anchorX + dirX * lockedW;
+          var cy = s.y + s.h / 2;
+          y0 = Math.round(cy - lockedH / 2);
+          y1 = y0 + lockedH;
+        } else if (hasY && !hasX) {
+          // 拖上下边：按新高度等比推宽度，水平方向保持中心不变
+          lockedH = clamp(Math.max(1, Math.round(Math.abs(curImg.y - anchorY))), 1, RECT_MAX_SIDE_PX);
+          lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+          if (lockedW === RECT_MAX_SIDE_PX) {
+            lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+          }
+          dirY = curImg.y >= anchorY ? 1 : -1;
+          y0 = anchorY;
+          y1 = anchorY + dirY * lockedH;
+          var cx = s.x + s.w / 2;
+          x0 = Math.round(cx - lockedW / 2);
+          x1 = x0 + lockedW;
+        } else if (hasX && hasY) {
+          // 拖四角：锚定对角，以相对变化更大轴推另一轴
+          var rawW = Math.max(1, Math.abs(curImg.x - anchorX));
+          var rawH = Math.max(1, Math.abs(curImg.y - anchorY));
+          if (Math.abs(rawH - s.h) / Math.max(1, s.h) > Math.abs(rawW - s.w) / Math.max(1, s.w)) {
+            lockedH = clamp(Math.round(rawH), 1, RECT_MAX_SIDE_PX);
+            lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+            if (lockedW === RECT_MAX_SIDE_PX) {
+              lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+            }
+          } else {
+            lockedW = clamp(Math.round(rawW), 1, RECT_MAX_SIDE_PX);
+            lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+            if (lockedH === RECT_MAX_SIDE_PX) {
+              lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+            }
+          }
+          dirX = curImg.x >= anchorX ? 1 : -1;
+          dirY = curImg.y >= anchorY ? 1 : -1;
+          x0 = anchorX;
+          x1 = anchorX + dirX * lockedW;
+          y0 = anchorY;
+          y1 = anchorY + dirY * lockedH;
+        }
+      }
       var n = normalizeRect(x0, y0, x1, y1);
       if (!n) return; // 非法（NaN）保持上帧
       nx = n.x; ny = n.y; nw = n.w; nh = n.h;
@@ -6710,12 +6808,18 @@
     annoCanvasHasContent = false;
   }
 
-  // 把图像坐标转为画布层屏幕坐标（自带旋转支持）
+  // 把图像坐标转为画布层屏幕坐标（自带旋转与水平镜像支持）
   function imgToCanvas(ix, iy) {
     if (!viewer || !viewer.viewport) return { x: 0, y: 0 };
     var p = viewer.viewport.imageToViewerElementCoordinates(
       new OpenSeadragon.Point(ix, iy));
-    return { x: p.x, y: p.y };
+    var x = p.x;
+    if (isViewportFlipped()) {
+      var cw = viewerContainerWidth(viewer.container && viewer.container.getBoundingClientRect
+        ? viewer.container.getBoundingClientRect() : null);
+      if (cw > 0) x = cw - x;
+    }
+    return { x: x, y: p.y };
   }
 
   // 当前切片的标注展开为扁平 item 列表（带 label/type/几何）
@@ -8112,11 +8216,9 @@
     return false;
   }
 
-  // 屏幕坐标 → 图像坐标
+  // 屏幕坐标 → 图像坐标（含旋转与水平镜像换算）
   function screenToImg(e) {
-    var rect = viewer.container.getBoundingClientRect();
-    var p = viewer.viewport.viewerElementToImageCoordinates(
-      new OpenSeadragon.Point(e.clientX - rect.left, e.clientY - rect.top));
+    var p = clientToImageCoords(e.clientX, e.clientY);
     return { x: Math.round(p.x), y: Math.round(p.y) };
   }
   function screenPt(e) {
@@ -15234,10 +15336,14 @@
     ensurePopInBody(pop);
     var r = btn.getBoundingClientRect();
     if (!r) return;
-    var pw = pop.offsetWidth || 0;
-    var ph = pop.offsetHeight || 0;
     var vw = window.innerWidth || 1024;
     var vh = window.innerHeight || 768;
+    // 窄屏（如 390px）先限制最大宽度再测折行后的宽高，防止右侧溢出视口
+    if (pop.style) {
+      pop.style.maxWidth = Math.max(120, vw - 16) + "px";
+    }
+    var pw = pop.offsetWidth || 0;
+    var ph = pop.offsetHeight || 0;
     var left = r.right - pw;
     if (left < 8) left = 8;
     if (left + pw > vw - 8) left = vw - 8 - pw;

@@ -2560,10 +2560,12 @@ def _render_context_post_response(desc_or_name, body):
     return jsonify(payload)
 
 
-def _rect_size_mm(safe, side_px):
+def _rect_size_mm(safe, side_px, desc=None):
     """AI 落标只带 side_px；用切片 mpp 换算物理边长（mm）。读不到 mpp 则 0。"""
     try:
-        mpp = (_slide_info_dict(safe) or {}).get("mpp_x")
+        info = (_slide_info_dict_desc(desc) if desc is not None
+                else _slide_info_dict(safe)) or {}
+        mpp = info.get("mpp_x")
         if mpp and float(mpp) > 0 and side_px:
             return round(int(side_px) * float(mpp) / 1000.0, 2)
     except Exception:
@@ -2571,7 +2573,7 @@ def _rect_size_mm(safe, side_px):
     return 0.0
 
 
-def _rect_dims_size_mm(safe, w, h):
+def _rect_dims_size_mm(safe, w, h, desc=None):
     """v2 矩形的 size_mm 兼容值：仅真正方形给换算值；非正方形 0.0（§6.3）。
 
     size_mm 是单值展示附属信息，非正方形不得用单值冒充宽高（width_mm/
@@ -2579,7 +2581,7 @@ def _rect_dims_size_mm(safe, w, h):
     """
     try:
         if w is not None and h is not None and int(w) == int(h):
-            return _rect_size_mm(safe, int(w))
+            return _rect_size_mm(safe, int(w), desc=desc)
     except (TypeError, ValueError):
         pass
     return 0.0
@@ -2653,14 +2655,19 @@ def _fmt_level0(v):
     return str(int(f)) if f.is_integer() else "%.2f" % f
 
 
-def _annotation_slide_bounds(safe):
+def _annotation_slide_bounds(safe, desc=None, path=None):
     """取切片 level-0 尺寸 (width, height)；读不到返回 (None, None)。
 
-    与 _rect_size_mm 同一数据来源（_slide_info_dict → slide_cache 的 mtime
-    感知元数据缓存），同一请求内 size_mm 换算与边界校验不会重复打开切片。
+    优先按已授权的 descriptor（_slide_info_dict_desc，支持无旧别名的
+    id_bundle 切片）读元数据；未提供 desc 时回退旧名通道 _slide_info_dict。
+    与 _rect_size_mm 同一数据来源（slide_cache 的 mtime 感知元数据缓存），
+    同一请求内 size_mm 换算与边界校验不会重复打开切片。
     """
     try:
-        info = _slide_info_dict(safe) or {}
+        if desc is not None:
+            info = _slide_info_dict_desc(desc, path=path) or {}
+        else:
+            info = _slide_info_dict(safe) or {}
         width = info.get("width")
         height = info.get("height")
         if (isinstance(width, (int, float)) and not isinstance(width, bool)
@@ -2673,10 +2680,75 @@ def _annotation_slide_bounds(safe):
     return None, None
 
 
-def _validate_annotation_rect(safe, x, y, w, h=None):
+_DEFAULT_ANNOTATION_SLIDE_BOUNDS = _annotation_slide_bounds
+
+
+def _call_annotation_slide_bounds(safe, desc=None, path=None):
+    """调用 _annotation_slide_bounds（兼容单参/双参测试桩 monkeypatch）。"""
+    fn = _annotation_slide_bounds
+    if fn is _DEFAULT_ANNOTATION_SLIDE_BOUNDS:
+        return fn(safe, desc=desc, path=path)
+    try:
+        return fn(safe, desc=desc, path=path)
+    except TypeError:
+        try:
+            return fn(safe, path=path)
+        except TypeError:
+            return fn(safe)
+
+
+def _desc_for_roi(roi):
+    """由已持久化 ROI 行解析切片 descriptor（优先 slide_id，缺省回退 legacy 名）。"""
+    if not isinstance(roi, dict):
+        return None
+    sid = roi.get("slide_id")
+    if sid:
+        try:
+            d = slide_store.resolve_slide_id(sid)
+            if d is not None:
+                return d
+        except Exception:
+            pass
+    sl = roi.get("slide") or ""
+    if sl:
+        try:
+            return _resolve_legacy_read(sl)
+        except Exception:
+            pass
+    return None
+
+
+def _should_require_slide_bounds(desc, path=None):
+    """判定是否必须 fail-closed 要求读出切片尺寸。
+
+    生产环境（非 TESTING）恒定 fail-closed；TESTING 模式下若存在真实切片文件
+    （非极小字节测试桩，如 >=64 字节或含常见影像魔数头）同样 fail-closed，
+    同时保留既有无真实影像测试桩（如 b"svs-stub"）的降级单测预期。
+    """
+    if not app.config.get("TESTING"):
+        return True
+    p = path
+    if p is None and desc is not None:
+        try:
+            p = _desc_path(desc)
+        except Exception:
+            p = None
+    if p is None:
+        return False
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if st.st_size >= 64:
+        return True
+    return False
+
+
+def _validate_annotation_rect(safe, x, y, w, h=None, desc=None, path=None,
+                              require_bounds=None):
     """正式标注矩形的统一切片几何校验（升级 C §6.2/§6.3-4，通用矩形）。
 
-    规则（/internal/ai/annotate、plugin v1 annotate 与 /api/annotation 共用）：
+    规则（/internal/ai/annotate 与 plugin v1 annotate 共用）：
       - x/y 为有限数且 ≥0；w/h 为有限数且在 1..40000（正方形调用 w=h=side_px）；
       - x + w ≤ slide_width、y + h ≤ slide_height
         （矩形右/下边界不得越出切片 level-0 边界）。
@@ -2685,8 +2757,8 @@ def _validate_annotation_rect(safe, x, y, w, h=None):
     超出多少与切片 level-0 尺寸，details 供 plugin v1 错误信封附带结构化字段。
     越界一律 400 拒绝、绝不静默裁剪（静默裁剪会改变病理证据位置和范围）。
 
-    切片尺寸读不到（文件损坏/测试桩）时不做包含校验，与 _rect_size_mm 读不
-    到 mpp 返回 0 的降级语义一致；有限性/范围校验不依赖切片尺寸，恒定执行。
+    明确存在真实切片对象但尺寸读取失败时 fail-closed 拒绝；仅无真实文件的测试
+    桩场景保留既有降级语义。
     """
     if h is None:
         h = w  # 旧正方形调用形态兜底
@@ -2704,9 +2776,14 @@ def _validate_annotation_rect(safe, x, y, w, h=None):
                 % (_ANNOTATION_MAX_SIDE_PX, _fmt_level0(w), _fmt_level0(h)),
                 {"w": w, "h": h})
     # 2) 切片右/下边界包含校验（§6.2）
-    slide_w, slide_h = _annotation_slide_bounds(safe)
-    if slide_w is None:
-        return None  # 尺寸不可读 → 不做包含校验（见 docstring 降级语义）
+    slide_w, slide_h = _call_annotation_slide_bounds(safe, desc=desc, path=path)
+    if slide_w is None or slide_h is None:
+        req = (_should_require_slide_bounds(desc, path=path)
+               if require_bounds is None else bool(require_bounds))
+        if req:
+            return ("无法读取切片尺寸，已拒绝标注几何写入",
+                    {"reason": "slide_bounds_unavailable"})
+        return None  # 无真实文件测试桩 → 不做包含校验
     right, bottom = x + w, y + h
     edges = []
     overshoot = {}
@@ -2740,7 +2817,8 @@ def _validate_annotation_rect(safe, x, y, w, h=None):
     return msg, details
 
 
-def _validate_annotation_points(safe, typ, body):
+def _validate_annotation_points(safe, typ, body, desc=None, path=None,
+                                require_bounds=None):
     """H（AI 描绘）：polygon/freehand 点列的解析与切片边界校验。
 
     typ 为 "polygon"（简单多边形：≥3 不同顶点、非零面积、拒绝自交）或
@@ -2764,10 +2842,14 @@ def _validate_annotation_points(safe, typ, body):
     except ValueError as e:
         return None, (str(e), {"type": typ})
     points = norm.get("points") or []
-    # 切片边界：点列全部坐标不得越出 level-0 边界（尺寸不可读时降级为仅
-    # 非负校验——_validate_geom 已拒绝负坐标，与矩形路径同一降级语义）。
-    slide_w, slide_h = _annotation_slide_bounds(safe)
-    if slide_w is None:
+    # 切片边界：点列全部坐标不得越出 level-0 边界（真实切片尺寸不可读时 fail-closed）
+    slide_w, slide_h = _call_annotation_slide_bounds(safe, desc=desc, path=path)
+    if slide_w is None or slide_h is None:
+        req = (_should_require_slide_bounds(desc, path=path)
+               if require_bounds is None else bool(require_bounds))
+        if req:
+            return None, ("无法读取切片尺寸，已拒绝标注几何写入",
+                          {"reason": "slide_bounds_unavailable"})
         return norm, None
     for p in points:
         if p[0] > slide_w or p[1] > slide_h:
@@ -17359,56 +17441,59 @@ def _slide_crop_impl(desc):
         w = h = size
 
     subject = _current_uid() or "local"
-    with slide_cache.borrow_pair(entry) as pair:
-        # context 解析（含 token 验签/revision 绑定）在解码前（§7.4）
-        try:
-            ctx, fp = _resolve_pair_context(pair, skey, path=path,
-                                            token=token,
-                                            flag=_multichannel_enabled(),
-                                            revision=_slide_revision(desc, path))
-        except (slide_render.RenderRequestError,
-                slide_io.SlideRenderError) as e:
-            return _render_error_response(e)
-        osr = _region_view(pair, ctx, fp)
-        width, height = osr.dimensions
-        # 允许负坐标与部分超框，但必须与切片存在有效交集；完全脱离切片拒绝 400。
-        # w/h 与旧 size 兼容分支统一按完整请求尺寸输出，超框部分补纯白底 RGB(255,255,255)。
-        ix0 = max(0, x)
-        iy0 = max(0, y)
-        ix1 = min(width, x + w)
-        iy1 = min(height, y + h)
-        if ix1 <= ix0 or iy1 <= iy0:
-            return jsonify(error="裁剪区域完全脱离图像边界（与切片无交集）"), 400
-        x2, y2, w2, h2 = x, y, w, h
-        # 像素硬闸：完整输出画布 w*h，任何解码前拒绝（防超大白底画布打爆内存）
-        try:
-            crop_guard.check_pixel_limit(w2, h2)
-        except crop_guard.CropTooLargeError as e:
-            return jsonify(error=str(e), code=e.code,
-                           max_pixels=crop_guard.CROP_MAX_PIXELS), 413
-        # 每分钟像素预算（按用户）+ 并发闸：read_region 前。
-        # 真实成本 = 完整输出画布像素量 × 启用通道数（§7.4：8 通道不能当 1 通道计费）
-        n_channels = len(ctx.get("active_channels") or ()) if ctx else 1
-        allowed, retry_after = crop_guard.admit_pixels(
-            subject, w2 * h2 * max(1, n_channels))
-        if not allowed:
-            resp = jsonify(error="crop 请求过于频繁，请稍后重试",
-                           code="crop_rate_limited", retry_after=retry_after)
-            resp.headers["Retry-After"] = str(int(max(1, retry_after)))
-            return resp, 429
-        slot = crop_guard.acquire_slot()
-        if slot is None:
-            return jsonify(error="crop 并发已达上限，请稍后重试",
-                           code="crop_busy"), 429
-        try:
+    slot = None
+    try:
+        with slide_cache.borrow_pair(entry) as pair:
+            # context 解析（含 token 验签/revision 绑定）在解码前（§7.4）
+            try:
+                ctx, fp = _resolve_pair_context(pair, skey, path=path,
+                                                token=token,
+                                                flag=_multichannel_enabled(),
+                                                revision=_slide_revision(desc, path))
+            except (slide_render.RenderRequestError,
+                    slide_io.SlideRenderError) as e:
+                return _render_error_response(e)
+            osr = _region_view(pair, ctx, fp)
+            width, height = osr.dimensions
+            # 允许负坐标与部分超框，但必须与切片存在有效交集；完全脱离切片拒绝 400。
+            # w/h 与旧 size 兼容分支统一按完整请求尺寸输出，超框部分补纯白底 RGB(255,255,255)。
+            ix0 = max(0, x)
+            iy0 = max(0, y)
+            ix1 = min(width, x + w)
+            iy1 = min(height, y + h)
+            if ix1 <= ix0 or iy1 <= iy0:
+                return jsonify(error="裁剪区域完全脱离图像边界（与切片无交集）"), 400
+            x2, y2, w2, h2 = x, y, w, h
+            # 真实成本 = 完整输出画布像素量 × 启用通道数（§7.4：多通道不能当 1 通道计费）
+            n_channels = max(1, len(ctx.get("active_channels") or ()) if ctx else 1)
+            # 像素硬闸：完整输出画布 w*h*channels，任何解码前拒绝（防超大画布/多通道打爆内存）
+            try:
+                crop_guard.check_pixel_limit(w2, h2, channels=n_channels)
+            except crop_guard.CropTooLargeError as e:
+                return jsonify(error=str(e), code=e.code,
+                               max_pixels=crop_guard.CROP_MAX_PIXELS), 413
+            # 每分钟像素预算（按用户）+ 并发闸：read_region 前。
+            allowed, retry_after = crop_guard.admit_pixels(
+                subject, w2 * h2 * n_channels)
+            if not allowed:
+                resp = jsonify(error="crop 请求过于频繁，请稍后重试",
+                               code="crop_rate_limited", retry_after=retry_after)
+                resp.headers["Retry-After"] = str(int(max(1, retry_after)))
+                return resp, 429
+            slot = crop_guard.acquire_slot()
+            if slot is None:
+                return jsonify(error="crop 并发已达上限，请稍后重试",
+                               code="crop_busy"), 429
             region = crop_guard.read_white_padded_crop(
                 osr, x2, y2, w2, h2, width, height)
-        finally:
-            crop_guard.release_slot(slot)
 
-    buf = io.BytesIO()
-    region.save(buf, format="PNG")
-    buf.seek(0)
+        # 持有并发槽直到 PNG 编码完成，防止并发编码绕过 CROP_MAX_CONCURRENT
+        buf = io.BytesIO()
+        region.save(buf, format="PNG")
+        buf.seek(0)
+    finally:
+        if slot is not None:
+            crop_guard.release_slot(slot)
 
     # R-19（P2）：下载名优先 original_filename 展示快照（无则 legacy 名）；
     # _crop_download_name 的 stem 拼接即既有安全编码（无 CRLF 面）。
@@ -22721,7 +22806,8 @@ def internal_ai_annotate():
                            detail=attest_conflict,
                            current_slide_asset_revision=_ai_write_revision(
                                _gate, safe)), 409
-        points_norm, perr = _validate_annotation_points(safe, body_type, body)
+        points_norm, perr = _validate_annotation_points(
+            safe, body_type, body, desc=_gate)
         if perr is not None:
             return jsonify(error=perr[0]), 400
         # 技能溯源（0082 / 契约 §6）：可选 additive，仅点列路径。
@@ -22748,8 +22834,8 @@ def internal_ai_annotate():
         w_px, h_px = rw, rh
         side_px = rside
         # 切片几何统一校验（§6.2，批次 4a：矩形右/下边界不得越出切片 level-0
-        # 边界；与 plugin v1 annotate 共用同一套规则，越界 400 不静默裁剪）。
-        reject = _validate_annotation_rect(safe, x, y, w_px, h_px)
+        # 边界；传入已解析 desc 支持无旧别名 id_bundle 切片，越界 400 不静默裁剪）。
+        reject = _validate_annotation_rect(safe, x, y, w_px, h_px, desc=_gate)
         if reject is not None:
             return jsonify(error=reject[0]), 400
     note = body.get("note") or ""
@@ -22809,7 +22895,7 @@ def internal_ai_annotate():
                 share_store.ADMIN_TOKEN, safe, label, type="rect", note=note,
                 x=int(x), y=int(y), w=int(w_px), h=int(h_px),
                 **({"side_px": int(side_px)} if side_px is not None else {}),
-                size_mm=_rect_dims_size_mm(safe, w_px, h_px),
+                size_mm=_rect_dims_size_mm(safe, w_px, h_px, desc=_gate),
                 source="ai", created_by_session_id=session_id,
                 _effect_key=effect_key or None,
                 provenance=provenance,
@@ -24321,7 +24407,8 @@ def plugin_v1_annotate(slide, _by_id=False):
         if attest_conflict is not None:
             return _plugin_error(409, "slide_revision_conflict",
                                  attest_conflict)
-        points_norm, perr = _validate_annotation_points(safe, body_type, body)
+        points_norm, perr = _validate_annotation_points(
+            safe, body_type, body, desc=_gate)
         if perr is not None:
             return _plugin_error(400, "invalid_request", perr[0], details=perr[1])
         # 技能溯源（0082 / 契约 §6）：可选 additive，仅点列路径（矩形保持现状）。
@@ -24350,8 +24437,8 @@ def plugin_v1_annotate(slide, _by_id=False):
         w_px, h_px = rw, rh
         side_px = rside
         # 切片几何统一校验（§6.2，批次 4a：矩形右/下边界不得越出切片 level-0
-        # 边界；与 /internal/ai/annotate 共用同一套规则，越界 400 不静默裁剪）。
-        reject = _validate_annotation_rect(safe, x, y, w_px, h_px)
+        # 边界；传入已解析 desc 支持无旧别名 id_bundle 切片，越界 400 不静默裁剪）。
+        reject = _validate_annotation_rect(safe, x, y, w_px, h_px, desc=_gate)
         if reject is not None:
             return _plugin_error(400, "invalid_request", reject[0], details=reject[1])
     note = body.get("note") or ""
@@ -24417,7 +24504,7 @@ def plugin_v1_annotate(slide, _by_id=False):
                 share_store.ADMIN_TOKEN, safe, label, type="rect", note=note,
                 x=int(x), y=int(y), w=int(w_px), h=int(h_px),
                 **({"side_px": int(side_px)} if side_px is not None else {}),
-                size_mm=_rect_dims_size_mm(safe, w_px, h_px),
+                size_mm=_rect_dims_size_mm(safe, w_px, h_px, desc=_gate),
                 source="ai", created_by_session_id=session_id,
                 _effect_key=effect_key or None,
                 provenance=provenance,
@@ -28823,6 +28910,7 @@ def api_annotation_add():
             geom["h"] = body["height_px"]
     if typ == "rect":
         # 路径入口真实切片边界校验（人工矩形允许部分超框，要求与切片存在有效交集；
+        # 传入已授权 desc 支持无旧别名 id_bundle 切片，真实切片读尺寸失败 fail-closed；
         # AI 标注仍走 _validate_annotation_rect 保持严格图内校验）
         parse_body = dict(body)
         if "w" in geom:
@@ -28832,9 +28920,22 @@ def api_annotation_add():
         rx, ry, rw, rh, _rs, gerr = _parse_rect_request_geom(parse_body)
         if gerr:
             return jsonify(error=gerr), 400
-        slide_w, slide_h = _annotation_slide_bounds(safe)
+        slide_w, slide_h = _call_annotation_slide_bounds(safe, desc=desc)
         msg = share_shared._validate_rect_bounds(
-            rx, ry, rw, rh, slide_w, slide_h, allow_partial_oob=True)
+            rx, ry, rw, rh, slide_w, slide_h, allow_partial_oob=True,
+            require_bounds=_should_require_slide_bounds(desc))
+        if msg:
+            return jsonify(error=msg), 400
+    elif typ in ("arrow", "freehand", "polygon"):
+        # 非矩形人工标注保持严格图内边界校验（0 <= x <= slide_w, 0 <= y <= slide_h）
+        try:
+            norm_nr = share_shared._validate_geom(typ, geom)
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        slide_w, slide_h = _call_annotation_slide_bounds(safe, desc=desc)
+        msg = share_shared._validate_non_rect_bounds(
+            typ, norm_nr, slide_w, slide_h,
+            require_bounds=_should_require_slide_bounds(desc))
         if msg:
             return jsonify(error=msg), 400
     try:
@@ -29085,17 +29186,34 @@ def api_annotation_patch_by_id(annotation_id):
                slide=updated.get("slide"))
     if "geom" in body or "note" in body:
         geom = body.get("geom")
-        if geom is not None and (roi.get("type") or "rect") == "rect":
-            try:
-                eff = share_shared._effective_rect_geometry(roi, geom)
-            except ValueError as e:
-                return jsonify(error=str(e)), 400
-            slide_w, slide_h = _annotation_slide_bounds(roi.get("slide") or "")
-            msg = share_shared._validate_rect_bounds(
-                eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
-                allow_partial_oob=True)
-            if msg:
-                return jsonify(error=msg), 400
+        if geom is not None:
+            roi_type = roi.get("type") or "rect"
+            roi_desc = _desc_for_roi(roi)
+            if roi_type == "rect":
+                try:
+                    eff = share_shared._effective_rect_geometry(roi, geom)
+                except ValueError as e:
+                    return jsonify(error=str(e)), 400
+                slide_w, slide_h = _call_annotation_slide_bounds(
+                    roi.get("slide") or "", desc=roi_desc)
+                msg = share_shared._validate_rect_bounds(
+                    eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
+                    allow_partial_oob=True,
+                    require_bounds=_should_require_slide_bounds(roi_desc))
+                if msg:
+                    return jsonify(error=msg), 400
+            elif roi_type in ("arrow", "freehand", "polygon"):
+                try:
+                    norm_nr = share_shared._validate_geom(roi_type, geom)
+                except ValueError as e:
+                    return jsonify(error=str(e)), 400
+                slide_w, slide_h = _call_annotation_slide_bounds(
+                    roi.get("slide") or "", desc=roi_desc)
+                msg = share_shared._validate_non_rect_bounds(
+                    roi_type, norm_nr, slide_w, slide_h,
+                    require_bounds=_should_require_slide_bounds(roi_desc))
+                if msg:
+                    return jsonify(error=msg), 400
         try:
             updated = share_store.update_roi_by_annotation_id(
                 annotation_id, geom=geom, note=body.get("note"),
@@ -29381,19 +29499,34 @@ def api_annotation_set_shared(token, index):
         # 边界校验；旧客户端只给 side_px 编辑 v2 非正方形在此拒绝。
         if geom is not None:
             roi_for_geom = roi  # 绑定已解析行（不按 index 重读）
-            if roi_for_geom is not None and \
-                    (roi_for_geom.get("type") or "rect") == "rect":
-                try:
-                    eff = share_shared._effective_rect_geometry(roi_for_geom, geom)
-                except ValueError as e:
-                    return jsonify(error=str(e)), 400
-                slide_w, slide_h = _annotation_slide_bounds(
-                    roi_for_geom.get("slide") or "")
-                msg = share_shared._validate_rect_bounds(
-                    eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
-                    allow_partial_oob=True)
-                if msg:
-                    return jsonify(error=msg), 400
+            if roi_for_geom is not None:
+                roi_type = roi_for_geom.get("type") or "rect"
+                roi_desc = _desc_for_roi(roi_for_geom)
+                if roi_type == "rect":
+                    try:
+                        eff = share_shared._effective_rect_geometry(roi_for_geom, geom)
+                    except ValueError as e:
+                        return jsonify(error=str(e)), 400
+                    slide_w, slide_h = _call_annotation_slide_bounds(
+                        roi_for_geom.get("slide") or "", desc=roi_desc)
+                    msg = share_shared._validate_rect_bounds(
+                        eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
+                        allow_partial_oob=True,
+                        require_bounds=_should_require_slide_bounds(roi_desc))
+                    if msg:
+                        return jsonify(error=msg), 400
+                elif roi_type in ("arrow", "freehand", "polygon"):
+                    try:
+                        norm_nr = share_shared._validate_geom(roi_type, geom)
+                    except ValueError as e:
+                        return jsonify(error=str(e)), 400
+                    slide_w, slide_h = _call_annotation_slide_bounds(
+                        roi_for_geom.get("slide") or "", desc=roi_desc)
+                    msg = share_shared._validate_non_rect_bounds(
+                        roi_type, norm_nr, slide_w, slide_h,
+                        require_bounds=_should_require_slide_bounds(roi_desc))
+                    if msg:
+                        return jsonify(error=msg), 400
         try:
             # by-id 行锁写入（绑定已解析行），绝不按 index 二次定位
             updated = share_store.update_roi_by_annotation_id(

@@ -1037,45 +1037,75 @@ def _reject_preset_rect(share, safe, geom, path=None):
 
 
 def _reject_preset_rect_mm(share, safe, w, h, declared_mm=None, path=None):
-    """preset_only 的真实几何校验：正方形 + 可信 MPP 反算 mm ∈ roi_sizes。
+    """preset_only 的真实几何校验：按双轴可信 MPP 反算物理宽/高 ∈ roi_sizes。
 
+    各向异性 MPP（mpp_x != mpp_y）时，6/6.5mm 物理正方形对应的像素宽高不相等，
+    因此按 X/Y 双轴分别换算物理宽/高并核验两者同时落在同一预设值 ±2% 容差内；
+    各向同性 MPP（mpp_x == mpp_y）下与原正方形校验严格等价。
     编辑路径用本函数（无需客户端 size_mm；按真实几何反算）。declared_mm
-    提供时（新增路径）还要求反算值与自报值一致。
+    提供时（新增路径）还要求双轴反算值均与自报值一致。
     返回 None（通过）或 (message, http_status)。
     """
     try:
         w_i, h_i = int(w), int(h)
     except (TypeError, ValueError):
         return ("矩形几何非法", 400)
-    if w_i != h_i:
-        return ("本次分享仅允许正方形预设标记（6/6.5mm），不支持自定义矩形", 403)
+    if w_i <= 0 or h_i <= 0:
+        return ("矩形几何非法", 400)
     allowed = [float(v) for v in
                (share.get("roi_sizes") or list(share_store.DEFAULT_ROI_SIZES))]
     label_str = " / ".join(_fmt_mm(v) for v in allowed)
-    _w, _h, mpp_x, _mpp_y = _slide_dims_and_mpp(safe, path=path)
-    if not mpp_x:
+    _w, _h, mpp_x, mpp_y = _slide_dims_and_mpp(safe, path=path)
+    eff_mpp_y = mpp_y or mpp_x
+    if not mpp_x or not eff_mpp_y:
         return ("该切片缺少可信 MPP，无法核验预设尺寸；请在主站校准后重试", 403)
-    real_mm = w_i * mpp_x / 1000.0
+    real_w_mm = w_i * mpp_x / 1000.0
+    real_h_mm = h_i * eff_mpp_y / 1000.0
     if declared_mm is not None:
         smm = float(declared_mm)
-        if abs(real_mm - smm) > max(smm * _PRESET_MM_TOLERANCE, 0.01):
-            return ("标记实际尺寸（%.2fmm）与所选预设（%s mm）不符"
-                    % (real_mm, label_str), 403)
+        tol = max(smm * _PRESET_MM_TOLERANCE, 0.01)
+        if abs(real_w_mm - smm) > tol or abs(real_h_mm - smm) > tol:
+            return ("标记实际尺寸（%.2f×%.2fmm）与所选预设（%s mm）不符"
+                    % (real_w_mm, real_h_mm, label_str), 403)
         return None
     for v in allowed:
-        if abs(real_mm - v) <= max(v * _PRESET_MM_TOLERANCE, 0.01):
+        tol = max(v * _PRESET_MM_TOLERANCE, 0.01)
+        if abs(real_w_mm - v) <= tol and abs(real_h_mm - v) <= tol:
             return None
-    return ("标记实际尺寸（%.2fmm）不在本次分享允许的预设（%s mm）内"
-            % (real_mm, label_str), 403)
+    return ("标记实际尺寸（%.2f×%.2fmm）不在本次分享允许的预设（%s mm）内"
+            % (real_w_mm, real_h_mm, label_str), 403)
 
 
-def _reject_rect_out_of_bounds(safe, x, y, w, h, path=None):
+def _should_require_slide_bounds(path=None):
+    """生产环境恒 fail-closed；TESTING 模式下真实非桩切片文件同样 fail-closed。"""
+    if not app.config.get("TESTING"):
+        return True
+    if path is None:
+        return False
+    try:
+        return path.stat().st_size >= 64
+    except OSError:
+        return False
+
+
+def _reject_rect_out_of_bounds(safe, x, y, w, h, path=None, require_bounds=None):
     """rect 写入的真实切片边界校验（分享端人工路径：允许部分超框，需与切片有交集）。
 
     P2（缺口②）：path 显式给出时按解析后路径读（id_bundle 成员）。"""
     width, height, _mpp_x, _mpp_y = _slide_dims_and_mpp(safe, path=path)
+    req = (_should_require_slide_bounds(path=path)
+           if require_bounds is None else bool(require_bounds))
     return share_shared._validate_rect_bounds(
-        x, y, w, h, width, height, allow_partial_oob=True)
+        x, y, w, h, width, height, allow_partial_oob=True, require_bounds=req)
+
+
+def _reject_non_rect_out_of_bounds(typ, safe, geom, path=None, require_bounds=None):
+    """非矩形标注（arrow/freehand/polygon）的真实切片严格图内边界校验。"""
+    width, height, _mpp_x, _mpp_y = _slide_dims_and_mpp(safe, path=path)
+    req = (_should_require_slide_bounds(path=path)
+           if require_bounds is None else bool(require_bounds))
+    return share_shared._validate_non_rect_bounds(
+        typ, geom, width, height, require_bounds=req)
 
 
 # --------------------------------------------------------------------------- #
@@ -1786,58 +1816,61 @@ def _share_crop_impl(desc, token):
             return jsonify(error="参数越界（0<size<=%d）" % share_shared.RECT_MAX_SIDE_PX), 400
         w = h = size
 
-    with slide_cache.borrow_pair(entry) as pair:
-        # context 解析在解码前（§7.4）；失败 → 稳定 4xx/409
-        try:
-            ctx, fp = _resolve_pair(pair, skey, path=path,
-                                    token=render_tok,
-                                    flag=_multichannel_enabled(),
-                                    revision=_share_revision(desc))
-        except (slide_render.RenderRequestError,
-                slide_io.SlideRenderError) as e:
-            return _render_error(e)
-        osr = _region_view(pair, ctx, fp)
-        width, height = osr.dimensions
-        # 允许负坐标与部分超框，但必须与切片存在有效交集；完全脱离切片拒绝 400。
-        # w/h 与旧 size 兼容分支统一按完整请求尺寸输出，超框部分补纯白底 RGB(255,255,255)。
-        ix0 = max(0, x)
-        iy0 = max(0, y)
-        ix1 = min(width, x + w)
-        iy1 = min(height, y + h)
-        if ix1 <= ix0 or iy1 <= iy0:
-            return jsonify(error="裁剪区域完全脱离图像边界（与切片无交集）"), 400
-        x2, y2, w2, h2 = x, y, w, h
-        # 像素硬闸：完整输出画布 w*h，任何解码前拒绝（防超大白底画布打爆内存）
-        try:
-            crop_guard.check_pixel_limit(w2, h2)
-        except crop_guard.CropTooLargeError as e:
-            return jsonify(error=str(e), code=e.code,
-                           max_pixels=crop_guard.CROP_MAX_PIXELS), 413
-        # 每分钟像素预算（按 share capability）+ 并发闸：read_region 前。
-        # 真实成本 = 完整输出画布像素量 × 启用通道数（§7.4）
-        n_channels = len(ctx.get("active_channels") or ()) if ctx else 1
-        allowed, retry_after = crop_guard.admit_pixels(
-            token, w2 * h2 * max(1, n_channels))
-        if not allowed:
-            resp = jsonify(error="crop 请求过于频繁，请稍后重试",
-                           code="crop_rate_limited", retry_after=retry_after)
-            resp.headers["Retry-After"] = str(int(max(1, retry_after)))
-            return resp, 429
-        slot = crop_guard.acquire_slot()
-        if slot is None:
-            return jsonify(error="crop 并发已达上限，请稍后重试",
-                           code="crop_busy"), 429
-        try:
+    slot = None
+    try:
+        with slide_cache.borrow_pair(entry) as pair:
+            # context 解析在解码前（§7.4）；失败 → 稳定 4xx/409
+            try:
+                ctx, fp = _resolve_pair(pair, skey, path=path,
+                                        token=render_tok,
+                                        flag=_multichannel_enabled(),
+                                        revision=_share_revision(desc))
+            except (slide_render.RenderRequestError,
+                    slide_io.SlideRenderError) as e:
+                return _render_error(e)
+            osr = _region_view(pair, ctx, fp)
+            width, height = osr.dimensions
+            # 允许负坐标与部分超框，但必须与切片存在有效交集；完全脱离切片拒绝 400。
+            # w/h 与旧 size 兼容分支统一按完整请求尺寸输出，超框部分补纯白底 RGB(255,255,255)。
+            ix0 = max(0, x)
+            iy0 = max(0, y)
+            ix1 = min(width, x + w)
+            iy1 = min(height, y + h)
+            if ix1 <= ix0 or iy1 <= iy0:
+                return jsonify(error="裁剪区域完全脱离图像边界（与切片无交集）"), 400
+            x2, y2, w2, h2 = x, y, w, h
+            # 真实成本 = 完整输出画布像素量 × 启用通道数（§7.4）
+            n_channels = max(1, len(ctx.get("active_channels") or ()) if ctx else 1)
+            # 像素硬闸：完整输出画布 w*h*channels，任何解码前拒绝（防超大画布/多通道打爆内存）
+            try:
+                crop_guard.check_pixel_limit(w2, h2, channels=n_channels)
+            except crop_guard.CropTooLargeError as e:
+                return jsonify(error=str(e), code=e.code,
+                               max_pixels=crop_guard.CROP_MAX_PIXELS), 413
+            # 每分钟像素预算（按 share capability）+ 并发闸：read_region 前。
+            allowed, retry_after = crop_guard.admit_pixels(
+                token, w2 * h2 * n_channels)
+            if not allowed:
+                resp = jsonify(error="crop 请求过于频繁，请稍后重试",
+                               code="crop_rate_limited", retry_after=retry_after)
+                resp.headers["Retry-After"] = str(int(max(1, retry_after)))
+                return resp, 429
+            slot = crop_guard.acquire_slot()
+            if slot is None:
+                return jsonify(error="crop 并发已达上限，请稍后重试",
+                               code="crop_busy"), 429
             region = crop_guard.read_white_padded_crop(
                 osr, x2, y2, w2, h2, width, height)
-        finally:
+
+        # 持有并发槽直到 PNG 编码完成，防止并发编码绕过 CROP_MAX_CONCURRENT
+        buf = io.BytesIO()
+        region.save(buf, format="PNG")
+        buf.seek(0)
+    finally:
+        if slot is not None:
             crop_guard.release_slot(slot)
 
-    buf = io.BytesIO()
-    region.save(buf, format="PNG")
-    buf.seek(0)
-
-    stem = Path(desc.original_filename or safe).stem or "slide"
+    stem = Path(desc.original_filename or safe or desc.slide_id or "slide").stem or "slide"
     fp_suffix = ("_%s" % str(fp)[:8]) \
         if (_multichannel_enabled() and fp) else ""
     if w2 == h2:
@@ -2021,6 +2054,15 @@ def share_roi_add(token):
                                              path=desc_path)
             if msg:
                 return jsonify(error=msg), 400
+    elif typ in ("arrow", "freehand", "polygon"):
+        try:
+            norm_nr = share_shared._validate_geom(typ, geom)
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        msg = _reject_non_rect_out_of_bounds(
+            typ, safe, norm_nr, path=desc_path)
+        if msg:
+            return jsonify(error=msg), 400
 
     # note 可选（备注文本），透传给 store 校验/清洗
     note = body.get("note", "")
@@ -2154,6 +2196,39 @@ def share_roi_update_by_id(token, annotation_id):
     return _share_roi_patch(share, token, r, body)
 
 
+def _resolve_share_roi_slide(token, r):
+    """按标注记录的 slide_id（缺省回退 legacy 名）与分享成员资格解析切片描述符和资产路径。
+
+    与 share_roi_create 同口径，确保无旧别名的 id_bundle 切片在 PATCH 编辑几何时
+    按资产路径读取尺寸与 MPP，不再回退 UPLOAD_DIR / safe 触发 404。
+    返回 (roi_desc, desc_path) 或 (None, None)。
+    """
+    roi_desc = None
+    sid = (r.get("slide_id") or "").strip() if isinstance(r.get("slide_id"), str) else ""
+    if sid:
+        try:
+            roi_desc = slide_store.resolve_slide_id(sid)
+        except Exception:
+            roi_desc = None
+    if roi_desc is None and r.get("slide"):
+        safe_legacy = _sanitize_name(r.get("slide"))
+        if safe_legacy:
+            try:
+                roi_desc = slide_store.resolve_legacy_alias(safe_legacy)
+            except Exception:
+                roi_desc = None
+    if (roi_desc is None
+            or not _slide_member_readable(roi_desc)
+            or not _share_slide_member(token, roi_desc.slide_id)):
+        return None, None
+    try:
+        desc_path = slide_storage.resolve_descriptor_path(
+            roi_desc, root=UPLOAD_DIR)
+    except ValueError:
+        return None, None
+    return roi_desc, desc_path
+
+
 def _share_roi_patch(share, token, r, body):
     """share_roi_update(id) 共用主体：归属/归档校验后的 PATCH 语义。
 
@@ -2169,7 +2244,11 @@ def _share_roi_patch(share, token, r, body):
     expected = body.get("expected_revision")
     if not _roi_owned_by(r, _visitor_id()):
         return jsonify(error="只能编辑自己创建的标记"), 403
-    if _reject_archived_slide(share, r.get("slide")):
+    roi_desc, desc_path = _resolve_share_roi_slide(token, r)
+    if _reject_archived_slide(
+            share,
+            roi_desc.legacy_filename if roi_desc is not None else r.get("slide"),
+            slide_id=(roi_desc.slide_id if roi_desc is not None else r.get("slide_id"))):
         return jsonify(error="切片已归档只读"), 403
     # §6.3 锁字段解析（权限/归属校验之后，不向越权者泄露锁语义）
     lock_value = None
@@ -2181,25 +2260,39 @@ def _share_roi_patch(share, token, r, body):
             return jsonify(error="lock_with_geometry"), 400
         if expected is None:
             return jsonify(error="expected_revision_required"), 400
-    # 升级 C（§6.4）：rect 几何编辑在服务端复核生效几何——
-    #   - preset_only 分享：编辑后仍须是 roi_sizes 预设正方形（真实几何 + 可信
-    #     MPP 反算，两条路径一致，不允许编辑绕过）；
-    #   - 真实切片边界校验（不静默裁剪）；
+    # 升级 C（§6.4）：几何编辑按分享成员描述符解析同一资产路径并在服务端复核——
+    #   - preset_only 分享：编辑后仍须满足 roi_sizes 预设物理尺寸（双轴可信 MPP）；
+    #   - 真实切片边界校验（人工 rect 保交集、非矩形严格图内，不静默裁剪）；
     #   - 旧客户端只给 side_px 编辑 v2 非正方形 → 400（需升级后以 w/h 编辑）。
-    if geom is not None and (r.get("type") or "rect") == "rect":
-        safe_name = r.get("slide") or ""
-        try:
-            eff = share_shared._effective_rect_geometry(r, geom)
-        except ValueError as e:
-            return jsonify(error=str(e)), 400
-        if _rect_policy_of(share) != "custom":
-            reject = _reject_preset_rect_mm(share, safe_name, eff["w"], eff["h"])
-            if reject is not None:
-                return jsonify(error=reject[0]), reject[1]
-        msg = _reject_rect_out_of_bounds(
-            safe_name, eff["x"], eff["y"], eff["w"], eff["h"])
-        if msg:
-            return jsonify(error=msg), 400
+    if geom is not None:
+        if roi_desc is None or desc_path is None:
+            return jsonify(error="slide 不属于该分享"), 403
+        safe_name = roi_desc.legacy_filename or roi_desc.original_filename or r.get("slide") or ""
+        roi_type = r.get("type") or "rect"
+        if roi_type == "rect":
+            try:
+                eff = share_shared._effective_rect_geometry(r, geom)
+            except ValueError as e:
+                return jsonify(error=str(e)), 400
+            if _rect_policy_of(share) != "custom":
+                reject = _reject_preset_rect_mm(
+                    share, safe_name, eff["w"], eff["h"], path=desc_path)
+                if reject is not None:
+                    return jsonify(error=reject[0]), reject[1]
+            msg = _reject_rect_out_of_bounds(
+                safe_name, eff["x"], eff["y"], eff["w"], eff["h"],
+                path=desc_path)
+            if msg:
+                return jsonify(error=msg), 400
+        elif roi_type in ("arrow", "freehand", "polygon"):
+            try:
+                norm_nr = share_shared._validate_geom(roi_type, geom)
+            except ValueError as e:
+                return jsonify(error=str(e)), 400
+            msg = _reject_non_rect_out_of_bounds(
+                roi_type, safe_name, norm_nr, path=desc_path)
+            if msg:
+                return jsonify(error=msg), 400
     # §6.3 锁切换（行锁事务内 CAS；操作者只记主体种类，不落访客哈希）
     chained_expected = expected
     lock_result = None

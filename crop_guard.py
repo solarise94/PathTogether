@@ -82,20 +82,26 @@ class CropBusyError(Exception):
     code = "crop_busy"
 
 
-def check_pixel_limit(width, height, max_pixels=None):
-    """像素硬闸：clamp 后实际 width×height 超限抛 CropTooLargeError。
+def check_pixel_limit(width, height, max_pixels=None, channels=1):
+    """像素硬闸：完整画布 width×height×channels 超限抛 CropTooLargeError。
 
     在 read_region 之前调用（width/height 来自 osr.dimensions 元数据，
-    读取元数据不解码像素）。
+    读取元数据不解码像素）。``channels`` 默认 1，保持单参/双参/三参旧调用兼容。
     """
     limit = CROP_MAX_PIXELS if max_pixels is None else int(max_pixels)
     w, h = int(width), int(height)
+    ch = max(1, int(channels or 1))
     if w <= 0 or h <= 0:
         raise ValueError("crop 尺寸需为正")
-    if w * h > limit:
+    total = w * h * ch
+    if total > limit:
+        if ch > 1:
+            raise CropTooLargeError(
+                "裁剪区域 %d×%d×%d通道=%d 像素超过单请求上限 %d，请缩小范围或减少通道后重试"
+                % (w, h, ch, total, limit))
         raise CropTooLargeError(
             "裁剪区域 %d×%d=%d 像素超过单请求上限 %d，请缩小 size 后重试"
-            % (w, h, w * h, limit))
+            % (w, h, total, limit))
 
 
 class SlidingPixelWindow:

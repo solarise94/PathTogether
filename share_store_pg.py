@@ -1248,19 +1248,27 @@ def update_roi(token, index, geom=None, note=None, expected_revision=None):
                 _append_history(roi)  # 修改历史快照（修改前）
                 if geom is not None:
                     geom_full = dict(geom)
-                    if orig_type == "rect" and "size_mm" not in geom_full:
-                        geom_full["size_mm"] = roi.get("size_mm", 0.0)
                     if orig_type == "rect":
-                        # 升级 C：PATCH 兼容性校验（w/h 成对；旧 side_px 编辑
-                        # v2 非正方形拒绝），并把 side_px 补丁归一到记录版本
-                        _effective_rect_geometry(roi, geom_full)
-                        if ("side_px" in geom_full and "w" not in geom_full
-                                and "h" not in geom_full
-                                and roi.get("geometry_version") == 2):
-                            side_val = geom_full.pop("side_px")
-                            geom_full["w"] = side_val
-                            geom_full["h"] = side_val
-                    norm_g = _validate_geom(orig_type, geom_full)
+                        # 升级 C + 局部 PATCH 合并：在行锁内用 _effective_rect_geometry
+                        # 合并现有几何与局部 PATCH（如仅传 x,y 或仅传 side_px），再以
+                        # 合并后的完整几何走 _validate_geom 并持久化同一份几何。
+                        eff = _effective_rect_geometry(roi, geom_full)
+                        merged = {
+                            "x": eff["x"],
+                            "y": eff["y"],
+                            "size_mm": geom_full.get("size_mm", roi.get("size_mm", 0.0)),
+                        }
+                        if eff.get("geometry_version") == 2:
+                            merged["w"] = eff["w"]
+                            merged["h"] = eff["h"]
+                            if eff["w"] == eff["h"] and (
+                                    "side_px" in geom_full or "side_px" in roi):
+                                merged["side_px"] = eff["w"]
+                        else:
+                            merged["side_px"] = eff["w"]
+                        norm_g = _validate_geom(orig_type, merged)
+                    else:
+                        norm_g = _validate_geom(orig_type, geom_full)
                     norm_g["type"] = orig_type
                     roi.update(norm_g)
                     # 升级 C：v1→v2 升级（成对 w/h）且新几何非正方形时，清掉
@@ -1600,17 +1608,25 @@ def update_roi_by_annotation_id(annotation_id, geom=None, note=None,
                 _append_history(roi)
                 if geom is not None:
                     geom_full = dict(geom)
-                    if orig_type == "rect" and "size_mm" not in geom_full:
-                        geom_full["size_mm"] = roi.get("size_mm", 0.0)
                     if orig_type == "rect":
-                        _effective_rect_geometry(roi, geom_full)
-                        if ("side_px" in geom_full and "w" not in geom_full
-                                and "h" not in geom_full
-                                and roi.get("geometry_version") == 2):
-                            side_val = geom_full.pop("side_px")
-                            geom_full["w"] = side_val
-                            geom_full["h"] = side_val
-                    norm_g = _validate_geom(orig_type, geom_full)
+                        # 行锁内先合并现有几何与局部 PATCH，再校验并持久化同一份完整几何
+                        eff = _effective_rect_geometry(roi, geom_full)
+                        merged = {
+                            "x": eff["x"],
+                            "y": eff["y"],
+                            "size_mm": geom_full.get("size_mm", roi.get("size_mm", 0.0)),
+                        }
+                        if eff.get("geometry_version") == 2:
+                            merged["w"] = eff["w"]
+                            merged["h"] = eff["h"]
+                            if eff["w"] == eff["h"] and (
+                                    "side_px" in geom_full or "side_px" in roi):
+                                merged["side_px"] = eff["w"]
+                        else:
+                            merged["side_px"] = eff["w"]
+                        norm_g = _validate_geom(orig_type, merged)
+                    else:
+                        norm_g = _validate_geom(orig_type, geom_full)
                     norm_g["type"] = orig_type
                     roi.update(norm_g)
                     if orig_type == "rect" \

@@ -699,7 +699,7 @@ describe("分享页 static/share.js 超框交互、导出与 buildEditGeom", () 
 		// toggleRoi(6.5)：居中超框放置并显示超框轻提示
 		share.toggleRoi(6.5);
 		expect(share.state.roiMode).toBe(6.5);
-		expect(share.state.roi).toEqual({ x: 175, y: -32, side: 650 });
+		expect(share.state.roi).toEqual({ x: 175, y: -32, w: 650, h: 650, side: 650 });
 		const box = doc.created.filter((e) => e.id === "roi-box").pop() as FakeEl;
 		expect(box.classList.contains("roi-oob")).toBe(true);
 		const lbl = box.querySelector(".roi-label") as FakeEl;
@@ -709,9 +709,9 @@ describe("分享页 static/share.js 超框交互、导出与 buildEditGeom", () 
 		// 拖拽向左超出左界，且拖过头时被保交集夹取到 1 - 650
 		box.dispatch("pointerdown", { pointerId: 1, button: 0, buttons: 1, clientX: 400, clientY: 200 });
 		box.dispatch("pointermove", { pointerId: 1, button: 0, buttons: 1, clientX: 150, clientY: 160 });
-		expect(share.state.roi).toEqual({ x: -75, y: -72, side: 650 });
+		expect(share.state.roi).toEqual({ x: -75, y: -72, w: 650, h: 650, side: 650 });
 		box.dispatch("pointermove", { pointerId: 1, button: 0, buttons: 1, clientX: -5000, clientY: -5000 });
-		expect(share.state.roi).toEqual({ x: 1 - 650, y: 1 - 650, side: 650 });
+		expect(share.state.roi).toEqual({ x: 1 - 650, y: 1 - 650, w: 650, h: 650, side: 650 });
 		box.dispatch("pointerup", { pointerId: 1, button: 0, buttons: 0, clientX: -5000, clientY: -5000 });
 
 		// exportCrop 发送真实负坐标与成对 w/h（使用 slide_id 端点）
@@ -725,6 +725,260 @@ describe("分享页 static/share.js 超框交互、导出与 buildEditGeom", () 
 		expect(share.buildEditGeom({ type: "arrow", x1: -5, y1: -5, x2: 10, y2: 10 })).toEqual({
 			x1: 0, y1: 0, x2: 10, y2: 10,
 		});
+	});
+
+	it("Blocker 3 + Major 6 + Major 8：无旧别名导出文件名非空、镜像拖拽方向一致、各向异性 MPP 双轴 6.5mm 预设", async () => {
+		const i18n = loadI18nDicts();
+		const doc = fakeDoc();
+		const container = fakeEl("osd-container", "div", doc);
+		container.clientWidth = 1000;
+		container.clientHeight = 700;
+		container.getBoundingClientRect = () => ({ width: 1000, height: 700, left: 0, top: 0 });
+		const overlays = new Map<unknown, unknown>();
+		let flipped = false;
+		const viewer = {
+			container,
+			canvas: fakeEl("osd-canvas", "div", doc),
+			currentOverlays: [] as unknown[],
+			addHandler() {},
+			setMouseNavEnabled() {},
+			open() {},
+			getOverlayById: (el: unknown) => overlays.get(el) || null,
+			addOverlay: (o: { element: FakeEl; location: unknown }) => {
+				const wrapper = fakeEl("overlay-wrapper-" + o.element.id, "div", doc);
+				wrapper.appendChild(o.element);
+				overlays.set(o.element, o);
+				viewer.currentOverlays.push(o);
+			},
+			updateOverlay: (el: unknown, loc: unknown) => overlays.set(el, { element: el, location: loc }),
+			removeOverlay: (el: unknown) => overlays.delete(el),
+			viewport: {
+				getCenter: () => ({ x: 0.5, y: 0.5 }),
+				viewportToImageCoordinates: () => ({ x: 550, y: 292.5 }),
+				imageToViewportRectangle: (x: number, y: number, w: number, h: number) => ({ x, y, width: w, height: h }),
+				viewerElementToImageCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				imageToViewerElementCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				getContainerSize: () => ({ x: 1000, y: 700 }),
+				getFlip: () => flipped,
+				toggleFlip: () => { flipped = !flipped; },
+				setRotation() {},
+				fitBounds() {},
+				goHome() {},
+			},
+		};
+
+		const postedBodies: Array<Record<string, unknown>> = [];
+		const cropUrls: string[] = [];
+		const fetchImpl = vi.fn((url: string, init?: { method?: string; body?: string }) => {
+			const u = String(url);
+			if (u.endsWith("/api/slides")) {
+				return Promise.resolve({
+					ok: true, status: 200,
+					json: () => Promise.resolve([{
+						slide_id: "sld_aniso_idonly",
+						name: null, // 无旧别名（id-only）
+						display_name: "窄长样本",
+						original_filename: "aniso-strip.tif",
+						width: 1100, height: 585,
+						mpp_x: 10, mpp_y: 8.333333,
+						mpp_source: "metadata",
+						exists: true,
+					}]),
+				});
+			}
+			if (u.endsWith("/api/config")) {
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ roi_sizes: [6.5] }) });
+			}
+			if (u.endsWith("/api/rois")) {
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) });
+			}
+			if (u.endsWith("/api/roi") && init?.method === "POST") {
+				postedBodies.push(JSON.parse(init.body || "{}"));
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, index: 0 }) });
+			}
+			if (u.includes("/crop")) {
+				cropUrls.push(u);
+				return Promise.resolve({
+					ok: true, status: 200,
+					headers: { get: () => null },
+					blob: () => Promise.resolve(new Blob(["png"])),
+				});
+			}
+			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+		}) as unknown as typeof fetch;
+
+		const osd = Object.assign(() => viewer, {
+			Point: class { constructor(public x: number, public y: number) {} },
+			Placement: { TOP_LEFT: 1 },
+			OverlayRotationMode: { BOUNDING_BOX: 2 },
+		});
+		const loc = { href: "http://local/s/tok_idonly", pathname: "/s/tok_idonly" };
+		const w: Record<string, unknown> = {
+			HP_I18N: i18n,
+			HP_ViewerCore: { create: () => viewer },
+			__SHARE_TOKEN__: "tok_idonly",
+			OpenSeadragon: osd,
+			URL: { createObjectURL: () => "blob:idonly", revokeObjectURL() {} },
+			fetch: fetchImpl,
+			location: loc,
+			devicePixelRatio: 1,
+			innerWidth: 1280,
+			innerHeight: 900,
+			addEventListener() {},
+			removeEventListener() {},
+			requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+			setTimeout: (fn: () => void) => fn(),
+			clearTimeout() {},
+		};
+		new Function("window", geoSrc)(w);
+		(globalThis as Record<string, unknown>).OpenSeadragon = osd;
+		(globalThis as Record<string, unknown>).HP_ViewerCore = w.HP_ViewerCore;
+		(globalThis as Record<string, unknown>).document = doc;
+		(globalThis as Record<string, unknown>).window = w;
+		(globalThis as Record<string, unknown>).fetch = fetchImpl;
+		(globalThis as Record<string, unknown>).location = loc;
+		(globalThis as Record<string, unknown>).URL = w.URL;
+
+		new Function("window", "document", "fetch", "location", shareSrc)(w, doc, fetchImpl, loc);
+		(doc.docListeners["DOMContentLoaded"] || []).forEach((cb) => cb());
+		for (let i = 0; i < 16; i++) await Promise.resolve();
+
+		const share = w.HP_SHARE as {
+			state: { roi: { x: number; y: number; w: number; h: number; side: number } };
+			toggleRoi: (mm: number) => void;
+			exportCrop: () => void;
+		};
+
+		// 1) 各向异性 MPP（10 / 8.333333）下 6.5mm → w=650, h=780
+		share.toggleRoi(6.5);
+		expect(share.state.roi.w).toBe(650);
+		expect(share.state.roi.h).toBe(780);
+		const box = doc.created.filter((e) => e.id === "roi-box").pop() as FakeEl;
+		expect(box.parentNode?.id).toBe("overlay-wrapper-roi-box");
+		expect(box.parentNode?.style.zIndex).toBe("6");
+
+		// 2) 水平镜像（flipped=true）下向右拖 24 CSS px → 图像 x 减少 24（视觉上向右移 24px）
+		const startX = share.state.roi.x;
+		flipped = true;
+		box.dispatch("pointerdown", { pointerId: 2, button: 0, buttons: 1, clientX: 500, clientY: 300 });
+		box.dispatch("pointermove", { pointerId: 2, button: 0, buttons: 1, clientX: 524, clientY: 300 });
+		expect(share.state.roi.x).toBe(startX - 24);
+		box.dispatch("pointerup", { pointerId: 2, button: 0, buttons: 0, clientX: 524, clientY: 300 });
+
+		// 3) 保存传成对 w=650, h=780 且不传冲突 side_px
+		doc.getElementById("roi-label").value = "访客";
+		doc.getElementById("save-roi-btn").dispatch("click");
+		for (let i = 0; i < 6; i++) await Promise.resolve();
+		expect(postedBodies.length).toBe(1);
+		expect(postedBodies[0].w).toBe(650);
+		expect(postedBodies[0].h).toBe(780);
+		expect(postedBodies[0].side_px).toBeUndefined();
+
+		// 4) 无旧别名（name=null）切片点击导出不抛 null.replace，触发非空 PNG 下载文件名且传 w=650&h=780
+		let clickedDownload = "";
+		const origCreate = doc.createElement;
+		doc.createElement = (tag = "div") => {
+			const el = origCreate(tag);
+			if (tag.toLowerCase() === "a") {
+				el.click = () => { clickedDownload = String((el as Record<string, unknown>).download || ""); };
+			}
+			return el;
+		};
+		share.exportCrop();
+		for (let i = 0; i < 12; i++) await Promise.resolve();
+		expect(cropUrls.some((u) => u.includes("w=650&h=780"))).toBe(true);
+		expect(clickedDownload).toMatch(/^aniso-strip_6\.5mm_x-?\d+_y-?\d+\.png$/);
+	});
+});
+
+describe("主站回归：旋转/镜像拖拽、锁比例拖柄与 390px 窄屏面板", () => {
+	it("Major 6 + Minor 10 + Minor 11：旋转/镜像拖拽与叠加层级、锁比例拖柄缩放、390px 面板不溢出", async () => {
+		const styleCss = readFileSync(resolve(here, "../../static/style.css"), "utf8");
+		const shareCss = readFileSync(resolve(here, "../../static/share.css"), "utf8");
+		// 1) CSS 保障 #overlay-wrapper-roi-box 层级 > .anno-canvas(5)，且 .roi-settings 允许换行限宽
+		expect(styleCss).toMatch(/#overlay-wrapper-roi-box\s*\{[^}]*z-index:\s*6/);
+		expect(shareCss).toMatch(/#overlay-wrapper-roi-box\s*\{[^}]*z-index:\s*6/);
+		expect(styleCss).toMatch(/\.roi-settings\s*\{[^}]*flex-wrap:\s*wrap/);
+		expect(styleCss).toMatch(/\.roi-settings\s*\{[^}]*max-width:\s*calc\(100vw - 16px\)/);
+
+		// 2) 运行时验证：锁比例拖柄缩放 + 镜像拖拽/句柄方向 + 90°旋转拖拽 + 390px 窄屏定位
+		const h = await bootNarrowMainApp();
+		const doc = h.doc;
+		const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>;
+		const st = h.hooks.viewerState as unknown as {
+			roi: { x: number; y: number; w: number; h: number };
+			roiLockRatio: boolean;
+			rotation: number;
+			flipped: boolean;
+		};
+
+		// 390px 窄屏打开矩形工具：#roi-settings 限制 maxWidth <= 374px，不溢出视口
+		win.innerWidth = 390;
+		const roiBtn = doc.getElementById("roi-rect-btn");
+		roiBtn.getBoundingClientRect = () => ({ width: 40, height: 32, left: 340, top: 8, right: 380, bottom: 40 } as unknown as { width: number; height: number; left: number; top: number });
+		const roiSettings = doc.getElementById("roi-settings");
+		roiSettings.offsetWidth = 360;
+		roiSettings.offsetHeight = 64;
+		roiBtn.dispatch("click");
+		expect(roiSettings.style.maxWidth).toBe("374px");
+		const popLeft = parseInt(roiSettings.style.left || "0", 10);
+		expect(popLeft).toBeGreaterThanOrEqual(8);
+		expect(popLeft + roiSettings.offsetWidth).toBeLessThanOrEqual(382);
+
+		// 通过预设创建 roiBox，再设为 700×700 开启锁比例拖右柄 +42px → 742×742
+		const preset = doc.getElementById("roi-preset-select");
+		preset.value = "6.5";
+		preset.dispatch("change");
+		st.roi = { x: 100, y: 100, w: 700, h: 700 };
+		st.roiLockRatio = true;
+		const box = doc.created.filter((e) => e.id === "roi-box").pop() as FakeEl;
+		const rightHandle = box.children.find((c) => c.dataset.handle === "r") as FakeEl;
+		expect(rightHandle).toBeTruthy();
+
+		box.dispatch("pointerdown", {
+			pointerId: 10, button: 0, buttons: 1, clientX: 800, clientY: 450, target: rightHandle,
+		});
+		box.dispatch("pointermove", {
+			pointerId: 10, button: 0, buttons: 1, clientX: 842, clientY: 450, target: rightHandle,
+		});
+		expect(st.roi.w).toBe(742);
+		expect(st.roi.h).toBe(742);
+		box.dispatch("pointerup", { pointerId: 10, button: 0, buttons: 0, clientX: 842, clientY: 450 });
+
+		// 镜像下平移（flipped=true, containerW=1000）：向右拖 24 CSS px → 图像 x -24（视觉向右移 24px）
+		let flipped = true;
+		(h.viewer.viewport as Record<string, unknown>).getFlip = () => flipped;
+		(h.viewer.viewport as Record<string, unknown>).getContainerSize = () => ({ x: 1000, y: 700 });
+		st.flipped = true;
+		st.roiLockRatio = false;
+		st.roi = { x: 200, y: 100, w: 300, h: 300 };
+		box.dispatch("pointerdown", { pointerId: 11, button: 0, buttons: 1, clientX: 500, clientY: 250, target: box });
+		box.dispatch("pointermove", { pointerId: 11, button: 0, buttons: 1, clientX: 524, clientY: 250, target: box });
+		expect(st.roi.x).toBe(176);
+		box.dispatch("pointerup", { pointerId: 11, button: 0, buttons: 0, clientX: 524, clientY: 250 });
+
+		// 镜像下拖视觉左柄（roi-l，在图像空间对应右边 x+w=476）向左拖 50 CSS px → 右边扩大 50，w 变为 350，x 锚定 176
+		const leftHandle = box.children.find((c) => c.dataset.handle === "l") as FakeEl;
+		// 视觉左柄在 screen x = 1000 - (176 + 300) = 524，向左拖 50 → screen x = 474（unflipped x = 526）
+		box.dispatch("pointerdown", { pointerId: 12, button: 0, buttons: 1, clientX: 524, clientY: 250, target: leftHandle });
+		box.dispatch("pointermove", { pointerId: 12, button: 0, buttons: 1, clientX: 474, clientY: 250, target: leftHandle });
+		expect(st.roi.x).toBe(176);
+		expect(st.roi.w).toBe(350);
+		box.dispatch("pointerup", { pointerId: 12, button: 0, buttons: 0, clientX: 474, clientY: 250 });
+
+		// 90° 旋转下平移（viewerElementToImageCoordinates 模拟 90° 逆旋转：dx_screen → dy_img, dy_screen → -dx_img）
+		flipped = false;
+		st.flipped = false;
+		st.rotation = 90;
+		(h.viewer.viewport as Record<string, unknown>).viewerElementToImageCoordinates = (pt: { x: number; y: number }) => ({
+			x: -pt.y, y: pt.x,
+		});
+		st.roi = { x: 200, y: 100, w: 300, h: 300 };
+		box.dispatch("pointerdown", { pointerId: 13, button: 0, buttons: 1, clientX: 300, clientY: 200, target: box });
+		box.dispatch("pointermove", { pointerId: 13, button: 0, buttons: 1, clientX: 330, clientY: 220, target: box });
+		expect(st.roi.x).toBe(180);
+		expect(st.roi.y).toBe(130);
+		box.dispatch("pointerup", { pointerId: 13, button: 0, buttons: 0, clientX: 330, clientY: 220 });
 	});
 });
 

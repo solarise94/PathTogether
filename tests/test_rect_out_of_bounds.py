@@ -456,3 +456,413 @@ def test_geojson_export_preserves_negative_and_oob_rect():
             [-50, -32],
         ]],
     }
+
+
+# =========================================================================== #
+# 7. Reviewer 回归集：id-only 真实切片（无旧别名）边界校验、AI、分享编辑、
+#    局部 PATCH、多通道裁图并发槽、各向异性 MPP、非矩形右/下边界
+# =========================================================================== #
+def _make_narrow_tiff_bytes(w=1100, h=585, mpp_x=10.0, mpp_y=10.0):
+    """生成带真实物理分辨率（TIFF ResolutionUnit=CENTIMETER）的合成 TIFF。"""
+    import numpy as np
+    import tifffile
+
+    buf = io.BytesIO()
+    arr = np.full((h, w, 3), 180, dtype=np.uint8)
+    # 1 cm = 10_000 µm → pixels_per_cm = 10_000 / mpp
+    res = (10000.0 / float(mpp_x), 10000.0 / float(mpp_y))
+    tifffile.imwrite(
+        buf, arr, photometric="rgb", tile=(32, 32),
+        resolution=res, resolutionunit="CENTIMETER",
+    )
+    return buf.getvalue()
+
+
+def test_id_only_slide_human_rect_rejects_zero_intersection_and_fail_closed(monkeypatch):
+    """Blocker 1：无旧别名 id-only 切片主站人工矩形走 descriptor 读真实尺寸，
+    零交集 POST/PATCH 均 400，且真实切片尺寸读取失败时 fail-closed 拒绝。"""
+    from _pt_helpers import publish_test_slide
+
+    owner = _setup_owner()
+    sid = publish_test_slide(
+        "id-only-narrow.tif", _make_narrow_tiff_bytes(w=1100, h=585),
+        owner_user_id=owner["user_id"], upload_dir=app_mod.UPLOAD_DIR,
+    )
+    # 还原真实 _annotation_slide_bounds（不走 autouse fixture mock）
+    monkeypatch.setattr(app_mod, "_annotation_slide_bounds",
+                        app_mod._DEFAULT_ANNOTATION_SLIDE_BOUNDS)
+    with app_mod.slide_cache._info_cache_lock:
+        app_mod.slide_cache._info_cache.clear()
+
+    c = _client()
+    # 零交集 POST → 400
+    for bad in (
+        {"x": -100, "y": 10, "w": 100, "h": 100},
+        {"x": 1100, "y": 10, "w": 100, "h": 100},
+        {"x": 10, "y": 585, "w": 100, "h": 100},
+        {"x": 10, "y": -100, "w": 100, "h": 100},
+    ):
+        r = c.post("/api/annotation", json=dict(
+            {"slide_id": sid, "type": "rect", "label": "H"}, **bad))
+        assert r.status_code == 400, (bad, r.get_data(as_text=True))
+        assert "无有效交集" in r.get_json()["error"]
+
+    # 有效超框 POST → 200
+    ok = c.post("/api/annotation", json={
+        "slide_id": sid, "type": "rect", "label": "H",
+        "x": 225, "y": -32, "w": 650, "h": 650,
+    })
+    assert ok.status_code == 200, ok.get_data(as_text=True)
+    aid = ok.get_json()["annotation_id"]
+    idx = ok.get_json()["index"]
+
+    # 按 ID PATCH 到零交集 → 400
+    rp1 = c.patch("/api/annotation/id/%s" % aid, json={
+        "geom": {"x": 1100, "y": 0, "w": 100, "h": 100},
+    })
+    assert rp1.status_code == 400, rp1.get_data(as_text=True)
+
+    # 按索引 PATCH 到零交集 → 400
+    rp2 = c.patch("/api/annotation/admin/%d" % idx, json={
+        "geom": {"x": -100, "y": 0, "w": 100, "h": 100},
+    })
+    assert rp2.status_code == 400, rp2.get_data(as_text=True)
+
+    # 真实切片尺寸读取失败 → fail-closed 400
+    with mock.patch.object(app_mod, "_slide_info_dict_desc", return_value={}):
+        rf = c.post("/api/annotation", json={
+            "slide_id": sid, "type": "rect", "label": "H",
+            "x": 10, "y": 10, "w": 100, "h": 100,
+        })
+        assert rf.status_code == 400, rf.get_data(as_text=True)
+        assert "无法读取切片尺寸" in rf.get_json()["error"]
+
+
+def test_id_only_slide_ai_annotate_rejects_right_bottom_overflow_and_fail_closed(monkeypatch):
+    """Blocker 2：无旧别名 id-only 切片上 /internal/ai/annotate 与 plugin v1 by-id
+    均走已解析 desc 严格校验右/下边界，且读尺寸失败时 fail-closed 拒绝。"""
+    from _pt_helpers import publish_test_slide
+
+    owner = _setup_owner()
+    sid = publish_test_slide(
+        "id-only-ai.tif", _make_narrow_tiff_bytes(w=1100, h=585),
+        owner_user_id=owner["user_id"], upload_dir=app_mod.UPLOAD_DIR,
+    )
+    monkeypatch.setattr(app_mod, "_annotation_slide_bounds",
+                        app_mod._DEFAULT_ANNOTATION_SLIDE_BOUNDS)
+    with app_mod.slide_cache._info_cache_lock:
+        app_mod.slide_cache._info_cache.clear()
+    monkeypatch.setattr(app_mod, "_require_internal", lambda: None)
+    monkeypatch.setattr(app_mod, "_demo_public_mode", lambda: False)
+    monkeypatch.setattr(app_mod, "_audit", lambda *a, **k: None)
+    monkeypatch.setattr(app_mod, "_ai_write_revision", lambda gate, safe: "rev0")
+    monkeypatch.setattr(app_mod, "_require_plugin_token",
+                        lambda scope=None: ({"sub": "inst1"}, None))
+    grant = {"grant_id": "g1", "slide": "", "slide_id": sid,
+             "installation_id": "inst1", "created_by_user_id": owner["user_id"],
+             "session_id": "sess1"}
+    monkeypatch.setattr(app_mod, "_verify_run_grant", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(app_mod.share_store, "get_run_grant", lambda gid: grant)
+    monkeypatch.setattr(app_mod, "_archived_slide_names", lambda: [])
+    monkeypatch.setattr(app_mod.share_store, "get_plugin_installation",
+                        lambda iid: {"plugin_id": "histopilot", "version": "0"})
+
+    c = app_mod.app.test_client()
+    for bad in (
+        {"x": 1050, "y": 10, "width_px": 100, "height_px": 100},  # 右越界
+        {"x": 10, "y": 550, "width_px": 100, "height_px": 100},   # 下越界
+        {"x": 1100, "y": 0, "width_px": 50, "height_px": 50},     # 原点即越界
+    ):
+        r1 = c.post("/internal/ai/annotate",
+                    json=dict({"slide_id": sid, "label": "AI"}, **bad))
+        assert r1.status_code == 400, (bad, r1.get_data(as_text=True))
+        r2 = c.post("/api/plugin/v1/slides/by-id/%s/annotations" % sid,
+                    json=dict({"label": "AI", "session_id": "sess1"}, **bad),
+                    headers={"X-Run-Grant": "g1"})
+        assert r2.status_code == 400, (bad, r2.get_data(as_text=True))
+
+    # 合法贴边（1000+100==1100, 485+100==585）→ 200
+    ok_int = c.post("/internal/ai/annotate", json={
+        "slide_id": sid, "label": "AI",
+        "x": 1000, "y": 485, "width_px": 100, "height_px": 100,
+    })
+    assert ok_int.status_code == 200, ok_int.get_data(as_text=True)
+    ok_plg = c.post("/api/plugin/v1/slides/by-id/%s/annotations" % sid, json={
+        "label": "AI", "session_id": "sess1",
+        "x": 1000, "y": 485, "width_px": 100, "height_px": 100,
+    }, headers={"X-Run-Grant": "g1"})
+    assert ok_plg.status_code == 200, ok_plg.get_data(as_text=True)
+
+    # 真实切片读尺寸失败 → fail-closed 400
+    with mock.patch.object(app_mod, "_slide_info_dict_desc", return_value={}):
+        rf = c.post("/api/plugin/v1/slides/by-id/%s/annotations" % sid, json={
+            "label": "AI", "session_id": "sess1",
+            "x": 10, "y": 10, "width_px": 50, "height_px": 50,
+        }, headers={"X-Run-Grant": "g1"})
+        assert rf.status_code == 400, rf.get_data(as_text=True)
+
+
+def test_share_id_only_slide_rect_edit_position_succeeds(monkeypatch):
+    """Major 4：无旧别名 id-only 切片在分享页新建后，按索引与按 ID PATCH 移动位置均 200（不再 404）。"""
+    from _pt_helpers import publish_test_slide
+
+    owner = _setup_owner()
+    sid = publish_test_slide(
+        "id-only-share.tif",
+        _make_narrow_tiff_bytes(w=1100, h=585, mpp_x=10.0, mpp_y=10.0),
+        owner_user_id=owner["user_id"], upload_dir=app_mod.UPLOAD_DIR,
+    )
+    # 还原真实 _slide_dims_and_mpp（真实按资产路径读 TIFF 尺寸与 MPP）
+    monkeypatch.setattr(share_srv, "_slide_dims_and_mpp",
+                        _ORIG_SHARE_SLIDE_DIMS_AND_MPP)
+    share_srv.slide_cache._slide_cache.clear()
+
+    c = _client()
+    r_sh = c.post("/api/share/create", json={
+        "slide_ids": [sid], "expires_hours": 24, "roi_sizes": [6.5],
+    })
+    assert r_sh.status_code == 200, r_sh.get_data(as_text=True)
+    tok = r_sh.get_json()["token"]
+
+    sc = _share_client()
+    r_create = sc.post("/s/%s/api/roi" % tok, json={
+        "slide_id": sid, "type": "rect", "label": "Guest",
+        "x": 225, "y": -32, "w": 650, "h": 650, "size_mm": 6.5,
+    })
+    assert r_create.status_code == 200, r_create.get_data(as_text=True)
+    idx = r_create.get_json()["index"]
+    aid = share_store.list_rois(tok)[0]["annotation_id"]
+
+    # 按索引编辑位置 → 200（此前因按名查平铺路径返回 404）
+    r_idx = sc.patch("/s/%s/api/roi/%d" % (tok, idx), json={
+        "geom": {"x": 100, "y": -32, "w": 650, "h": 650},
+    })
+    assert r_idx.status_code == 200, r_idx.get_data(as_text=True)
+    assert r_idx.get_json()["x"] == 100
+
+    # 按 ID 局部 PATCH 仅改 x, y → 200
+    r_id = sc.patch("/s/%s/api/roi/id/%s" % (tok, aid), json={
+        "geom": {"x": -120, "y": -32},
+    })
+    assert r_id.status_code == 200, r_id.get_data(as_text=True)
+    assert (r_id.get_json()["x"], r_id.get_json()["w"], r_id.get_json()["h"]) == (-120, 650, 650)
+
+    # 移至零交集 → 400
+    r_bad = sc.patch("/s/%s/api/roi/%d" % (tok, idx), json={
+        "geom": {"x": -650, "y": 0, "w": 650, "h": 650},
+    })
+    assert r_bad.status_code == 400, r_bad.get_data(as_text=True)
+
+
+_ORIG_SHARE_SLIDE_DIMS_AND_MPP = share_srv._slide_dims_and_mpp
+
+
+def test_patch_by_id_partial_geom_merges_and_persists():
+    """Major 5：主站按 ID PATCH 仅传局部 geom（如只传 x,y 或只传 side_px）在行锁内合并并持久化。"""
+    _touch()
+    _setup_owner()
+    c = _client()
+
+    # 1) v2 非正方形：仅传 x, y → 200，保留原 w/h
+    r_v2 = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "type": "rect", "label": "V2",
+        "x": 10, "y": 20, "w": 320, "h": 170,
+    })
+    assert r_v2.status_code == 200
+    aid_v2 = r_v2.get_json()["annotation_id"]
+    rev_v2 = r_v2.get_json()["revision"]
+
+    rp = c.patch("/api/annotation/id/%s" % aid_v2, json={
+        "geom": {"x": -40, "y": 35},
+        "expected_revision": rev_v2,
+    })
+    assert rp.status_code == 200, rp.get_data(as_text=True)
+    stored = share_store.get_roi_by_annotation_id(aid_v2)
+    assert (stored["x"], stored["y"], stored["w"], stored["h"]) == (-40, 35, 320, 170)
+    assert stored["revision"] == rev_v2 + 1
+
+    # CAS 旧 revision 仍拒绝 409
+    r_cas = c.patch("/api/annotation/id/%s" % aid_v2, json={
+        "geom": {"x": 0, "y": 0}, "expected_revision": rev_v2,
+    })
+    assert r_cas.status_code == 409
+
+    # 非正方形只传 side_px 仍 400 拒绝
+    r_bad_side = c.patch("/api/annotation/id/%s" % aid_v2, json={
+        "geom": {"side_px": 100},
+    })
+    assert r_bad_side.status_code == 400
+
+    # 2) v1 正方形：只传 side_px，再只传 x, y → 均 200
+    r_v1 = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "type": "rect", "label": "V1",
+        "x": 15, "y": 25, "side_px": 100,
+    })
+    assert r_v1.status_code == 200
+    aid_v1 = r_v1.get_json()["annotation_id"]
+
+    rp_side = c.patch("/api/annotation/id/%s" % aid_v1, json={
+        "geom": {"side_px": 160},
+    })
+    assert rp_side.status_code == 200, rp_side.get_data(as_text=True)
+    st1 = share_store.get_roi_by_annotation_id(aid_v1)
+    assert (st1["x"], st1["y"], st1["side_px"]) == (15, 25, 160)
+
+    rp_xy = c.patch("/api/annotation/id/%s" % aid_v1, json={
+        "geom": {"x": -30, "y": 10},
+    })
+    assert rp_xy.status_code == 200, rp_xy.get_data(as_text=True)
+    st2 = share_store.get_roi_by_annotation_id(aid_v1)
+    assert (st2["x"], st2["y"], st2["side_px"]) == (-30, 10, 160)
+
+
+def test_crop_guard_multichannel_hard_limit_and_png_encode_holds_slot(monkeypatch):
+    """Major 7：四通道硬上限按 w*h*channels 在解码前拒绝 413；PNG 编码期间持续持有并发槽。"""
+    import threading
+
+    # 1) 纯函数：10×10 单通道过 100 上限，4 通道 (400 > 100) 拒绝
+    crop_guard.check_pixel_limit(10, 10, max_pixels=100, channels=1)
+    with pytest.raises(crop_guard.CropTooLargeError):
+        crop_guard.check_pixel_limit(10, 10, max_pixels=100, channels=4)
+
+    _touch()
+    _setup_owner()
+    tok = share_store.create_share(["narrow.svs"], 1)["token"]
+    c = _client()
+    sc = _share_client()
+
+    # 2) 主站 + 分享页：4 通道 + CROP_MAX_PIXELS=100，10×10 裁图解码前 413
+    monkeypatch.setattr(crop_guard, "CROP_MAX_PIXELS", 100)
+    four_ctx = {"active_channels": [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]}
+    for is_share in (False, True):
+        mod = share_srv if is_share else app_mod
+        patches, osr, _calls = _mock_textured_slide(mod, dims=(200, 120))
+        ctx_patch = mock.patch.object(
+            mod, "_resolve_pair" if is_share else "_resolve_pair_context",
+            side_effect=lambda *a, **k: (four_ctx, "fp4ch000"),
+        )
+        with patches[0], patches[1], ctx_patch, patches[3]:
+            url = (("/s/%s/api/slide/narrow.svs/crop?x=-2&y=-2&w=10&h=10" % tok)
+                   if is_share else
+                   "/api/slide/narrow.svs/crop?x=-2&y=-2&w=10&h=10")
+            r = (sc if is_share else c).get(url)
+            assert r.status_code == 413, r.get_data(as_text=True)
+            assert r.get_json()["code"] == "crop_too_large"
+            assert osr.read_region.call_count == 0
+
+    # 3) 并发设 1，首个请求暂停在 PNG 编码阶段时，第二个并发请求必须返回 429 crop_busy
+    monkeypatch.setattr(crop_guard, "CROP_MAX_PIXELS", 4096 ** 2)
+    for is_share in (False, True):
+        monkeypatch.setattr(crop_guard, "_CONCURRENCY_GATE",
+                            crop_guard._ConcurrencyGate(1))
+        entered_save = threading.Event()
+        release_save = threading.Event()
+        orig_save = Image.Image.save
+
+        def _slow_save(self, fp, format=None, **kwargs):
+            if format == "PNG" and not entered_save.is_set():
+                entered_save.set()
+                release_save.wait(timeout=5.0)
+            return orig_save(self, fp, format=format, **kwargs)
+
+        mod = share_srv if is_share else app_mod
+        patches, _osr, _calls = _mock_textured_slide(mod, dims=(200, 120))
+        url = (("/s/%s/api/slide/narrow.svs/crop?x=0&y=0&w=20&h=20" % tok)
+               if is_share else
+               "/api/slide/narrow.svs/crop?x=0&y=0&w=20&h=20")
+        first_status = []
+
+        def _run_first():
+            cli = _share_client() if is_share else _client()
+            resp = cli.get(url)
+            first_status.append(resp.status_code)
+
+        with patches[0], patches[1], patches[2], patches[3], \
+                mock.patch.object(Image.Image, "save", _slow_save):
+            t = threading.Thread(target=_run_first)
+            t.start()
+            assert entered_save.wait(timeout=5.0), "首个请求未进入 PNG 编码阶段"
+            # 编码期间槽仍被占用 → 第二个请求 429 crop_busy
+            r_busy = (_share_client() if is_share else _client()).get(url)
+            assert r_busy.status_code == 429, r_busy.get_data(as_text=True)
+            assert r_busy.get_json()["code"] == "crop_busy"
+            release_save.set()
+            t.join(timeout=5.0)
+            assert first_status == [200]
+            # 编码结束释放槽 → 后续请求恢复 200
+            r_after = (_share_client() if is_share else _client()).get(url)
+            assert r_after.status_code == 200
+
+
+def test_share_anisotropic_mpp_preset_validation(monkeypatch):
+    """Major 8：各向异性 MPP（mpp_x=10, mpp_y=8.333）下 6.5mm 对应 650×780 px，
+    双轴分别核验通过；失真的 650×650 px 与谎报 size_mm 均 403 拒绝。"""
+    _touch()
+    _setup_owner()
+    monkeypatch.setattr(
+        share_srv, "_slide_dims_and_mpp",
+        lambda safe, path=None: (1100, 585, 10.0, 8.333333),
+    )
+    tok = share_store.create_share(["narrow.svs"], 1, roi_sizes=[6.5])["token"]
+    sc = _share_client()
+
+    # 6.5mm @ (10.0, 8.333333) = (650, 780) px → 200（即使上下超框）
+    r_ok = sc.post("/s/%s/api/roi" % tok, json={
+        "slide": "narrow.svs", "type": "rect", "label": "Aniso",
+        "x": 225, "y": -97, "w": 650, "h": 780, "size_mm": 6.5,
+    })
+    assert r_ok.status_code == 200, r_ok.get_data(as_text=True)
+    aid = share_store.list_rois(tok)[0]["annotation_id"]
+
+    # 失真正方形 650×650（实际 6.50×5.42 mm）→ 403
+    r_distorted = sc.post("/s/%s/api/roi" % tok, json={
+        "slide": "narrow.svs", "type": "rect", "label": "Aniso",
+        "x": 225, "y": -32, "w": 650, "h": 650, "size_mm": 6.5,
+    })
+    assert r_distorted.status_code == 403
+
+    # PATCH 保持 650×780 移位 → 200；改为 650×650 → 403
+    r_p_ok = sc.patch("/s/%s/api/roi/id/%s" % (tok, aid), json={
+        "geom": {"x": 100, "y": -97, "w": 650, "h": 780},
+    })
+    assert r_p_ok.status_code == 200, r_p_ok.get_data(as_text=True)
+    r_p_bad = sc.patch("/s/%s/api/roi/id/%s" % (tok, aid), json={
+        "geom": {"x": 100, "y": -32, "w": 650, "h": 650},
+    })
+    assert r_p_bad.status_code == 403
+
+
+def test_non_rect_human_annotations_enforce_upper_bounds():
+    """Major 9：人工 arrow / freehand / polygon 补齐右/下边界校验（严格图内 0..W, 0..H）。"""
+    _touch()
+    _setup_owner()
+    tok = share_store.create_share(["narrow.svs"], 1)["token"]
+    c = _client()
+    sc = _share_client()
+
+    # NARROW_W=1000, NARROW_H=585
+    bad_cases = [
+        {"type": "arrow", "x1": 10, "y1": 10, "x2": 1001, "y2": 100},
+        {"type": "arrow", "x1": 10, "y1": 10, "x2": 100, "y2": 586},
+        {"type": "freehand", "points": [[10, 10], [500, 200], [1001, 100]]},
+        {"type": "freehand", "points": [[10, 10], [500, 200], [100, 586]]},
+        {"type": "polygon", "points": [[10, 10], [1001, 10], [500, 200]]},
+        {"type": "polygon", "points": [[10, 10], [200, 10], [100, 586]]},
+    ]
+    for payload in bad_cases:
+        rm = c.post("/api/annotation", json=dict({"slide": "narrow.svs", "label": "NR"}, **payload))
+        assert rm.status_code == 400, ("main", payload, rm.get_data(as_text=True))
+        rs = sc.post("/s/%s/api/roi" % tok, json=dict({"slide": "narrow.svs", "label": "NR"}, **payload))
+        assert rs.status_code == 400, ("share", payload, rs.get_data(as_text=True))
+
+    # 合法贴边（x==1000, y==585）→ 200；再 PATCH 越界 → 400
+    r_ok = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "label": "NR",
+        "type": "arrow", "x1": 0, "y1": 0, "x2": NARROW_W, "y2": NARROW_H,
+    })
+    assert r_ok.status_code == 200, r_ok.get_data(as_text=True)
+    aid = r_ok.get_json()["annotation_id"]
+    r_patch_bad = c.patch("/api/annotation/id/%s" % aid, json={
+        "geom": {"x1": 0, "y1": 0, "x2": NARROW_W + 1, "y2": 100},
+    })
+    assert r_patch_bad.status_code == 400

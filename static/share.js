@@ -150,7 +150,7 @@
     slide: null,         // 当前切片 {id,name,width,height,mppX,mppY,mppSource}（P2：id=slide_id）
     mppX: null,
     roiMode: null,
-    roi: { x: 0, y: 0, side: 0 },
+    roi: { x: 0, y: 0, w: 0, h: 0, side: 0 },
     rotation: 0,
     flipped: false,      // 是否水平翻转（镜像）
     drawMode: null,      // null | "arrow" | "freehand"（与 roiMode 互斥）
@@ -455,13 +455,14 @@
       // P2 合同 §5.8：chips 操作键 dataset.slideId（= slide_id；列表缺 id 的
       // 条目回落名——两键空间不相交）；dataset.name 保留供显示/调试
       var key = shareSlideKey(s);
-      var display = s.display_name || s.alias || s.name;
+      var display = s.display_name || s.alias || s.original_filename || s.name || key;
+      var rawName = s.original_filename || s.name || "";
       chip.textContent = display;
-      chip.title = ((s.display_name || s.alias)
-        ? (s.display_name || s.alias) + " (" + s.name + ")" : s.name) +
+      chip.title = (rawName && rawName !== display
+        ? display + " (" + rawName + ")" : display) +
         (s.error ? t("share.chip.read.fail") : "");
       chip.dataset.slideId = key;
-      chip.dataset.name = s.name;
+      chip.dataset.name = s.name || "";
       if (state.slide && String(state.slide.id || state.slide.name) === key) {
         chip.classList.add("active");
       }
@@ -522,6 +523,8 @@
     state.slide = {
       id: info.slide_id || null,   // P2：slide_id 操作键（列表缺 id 时为 null → 按名回落）
       name: info.name,
+      displayName: info.display_name || info.alias || "",
+      originalFilename: info.original_filename || "",
       width: info.width,
       height: info.height,
       mppX: info.mpp_x,
@@ -534,8 +537,9 @@
     state.mppX = info.mpp_x;
     state.rotation = 0;
 
-    els.currentSlide.textContent = info.display_name || info.alias || info.name;
-    els.currentSlide.title = info.name + (info.note ? " · " + info.note : "");
+    var slideTitle = info.display_name || info.alias || info.original_filename || info.name || info.slide_id || "";
+    els.currentSlide.textContent = slideTitle;
+    els.currentSlide.title = (info.original_filename || info.name || slideTitle) + (info.note ? " · " + info.note : "");
     updateMppSetterVisibility();
     exitRoi();
     // Wave 3（普通图片兼容）：无物理标尺切片禁用毫米预设入口（提示文案按
@@ -656,9 +660,26 @@
     return r.x < 0 || r.y < 0 || r.x + r.w > W || r.y + r.h > H;
   }
 
+  function roiDims(sizeMm) {
+    var mx = Number(state.mppX);
+    var my = Number((state.slide && state.slide.mppY) || state.mppX);
+    if (!(mx > 0) || !(my > 0)) return { w: 0, h: 0 };
+    return {
+      w: Math.round((sizeMm * 1000) / mx),
+      h: Math.round((sizeMm * 1000) / my),
+    };
+  }
+
   function roiSide(sizeMm) {
-    if (!state.mppX || state.mppX <= 0) return 0;
-    return Math.round((sizeMm * 1000) / state.mppX);
+    return roiDims(sizeMm).w;
+  }
+
+  function roiW() {
+    return (state.roi && (state.roi.w || state.roi.side)) || 0;
+  }
+
+  function roiH() {
+    return (state.roi && (state.roi.h || state.roi.side)) || 0;
   }
 
   function toggleRoi(sizeMm) {
@@ -687,21 +708,24 @@
     exitDrawMode();
     if (state.roiMode === sizeMm) { exitRoi(); return; }
 
-    var newSide = roiSide(sizeMm);
-    if (newSide <= 0) { toast(t("roi.calc.fail"), "error"); return; }
+    var dims = roiDims(sizeMm);
+    var newW = dims.w, newH = dims.h;
+    if (newW <= 0 || newH <= 0) { toast(t("roi.calc.fail"), "error"); return; }
 
     var W0 = state.slide.width, H0 = state.slide.height;
-    if (newSide > W0 || newSide > H0) {
+    var mppYEff = Number(state.slide.mppY || state.mppX);
+    if (newW > W0 || newH > H0) {
       var physW = (W0 * state.mppX / 1000).toFixed(1);
-      var physH = (H0 * state.mppX / 1000).toFixed(1);
+      var physH = (H0 * mppYEff / 1000).toFixed(1);
       toast(t("roi.out.of.range", { w: physW, h: physH, s: sizeMm, mpp: state.mppX }), "info");
     }
 
     var W = state.slide.width, H = state.slide.height;
     var cx, cy;
-    if (state.roiMode != null && state.roi.side > 0) {
-      cx = state.roi.x + state.roi.side / 2;
-      cy = state.roi.y + state.roi.side / 2;
+    var curW = roiW(), curH = roiH();
+    if (state.roiMode != null && curW > 0 && curH > 0) {
+      cx = state.roi.x + curW / 2;
+      cy = state.roi.y + curH / 2;
     } else {
       cx = W / 2; cy = H / 2;
       try {
@@ -710,13 +734,15 @@
         cx = imgPt.x; cy = imgPt.y;
       } catch (e) {}
     }
-    var x = clamp(Math.round(cx - newSide / 2), 1 - newSide, W - 1);
-    var y = clamp(Math.round(cy - newSide / 2), 1 - newSide, H - 1);
+    var x = clamp(Math.round(cx - newW / 2), 1 - newW, W - 1);
+    var y = clamp(Math.round(cy - newH / 2), 1 - newH, H - 1);
 
     state.roiMode = sizeMm;
     state.roi.x = x;
     state.roi.y = y;
-    state.roi.side = newSide;
+    state.roi.w = newW;
+    state.roi.h = newH;
+    state.roi.side = newW;
 
     createRoiBox();
     updateRoiOverlay();
@@ -808,9 +834,10 @@
   function updateRoiBoxLabel() {
     if (!roiBox || !state.slide) return;
     var r = state.roi;
-    if (r.side <= 0) return;
+    var rw = roiW(), rh = roiH();
+    if (rw <= 0 || rh <= 0) return;
     var oob = isRectOutOfBounds(
-      { x: r.x, y: r.y, w: r.side, h: r.side }, state.slide.width, state.slide.height
+      { x: r.x, y: r.y, w: rw, h: rh }, state.slide.width, state.slide.height
     );
     var label = roiBox.querySelector(".roi-label");
     if (label) {
@@ -823,10 +850,11 @@
   function updateRoiOverlay() {
     if (!roiBox || !state.slide) return;
     var r = state.roi;
-    if (r.side <= 0) return;
+    var rw = roiW(), rh = roiH();
+    if (rw <= 0 || rh <= 0) return;
     updateRoiBoxLabel();
 
-    var rect = viewer.viewport.imageToViewportRectangle(r.x, r.y, r.side, r.side);
+    var rect = viewer.viewport.imageToViewportRectangle(r.x, r.y, rw, rh);
     var existing = viewer.getOverlayById(roiBox);
     if (existing) {
       viewer.updateOverlay(roiBox, rect, OpenSeadragon.Placement.TOP_LEFT);
@@ -836,29 +864,72 @@
         location: rect,
         placement: OpenSeadragon.Placement.TOP_LEFT,
       };
-      if (state.rotation % 360 !== 0 &&
-          OpenSeadragon.OverlayRotationMode &&
-          OpenSeadragon.OverlayRotationMode.BOUNDING_BOX) {
-        opts.rotationMode = OpenSeadragon.OverlayRotationMode.BOUNDING_BOX;
-      }
       viewer.addOverlay(opts);
     }
+    if (roiBox.parentNode && roiBox.parentNode.id === "overlay-wrapper-roi-box" &&
+        roiBox.parentNode.style) {
+      roiBox.parentNode.style.zIndex = "6";
+    }
     // §6.1：临时框创建后出现就近工具条（[保存为标记][锁定位置][⋯]）
-    if (rectModeActive() && state.roi.side > 0) openAnnoToolbar();
+    if (rectModeActive() && roiW() > 0 && roiH() > 0) openAnnoToolbar();
   }
 
-  // 用指定的图像坐标重建 ROI 框（跳转账使用）
-  function rebuildRoi(x, y, side, sizeMm) {
+  // 用指定的图像坐标重建 ROI 框（支持 (x, y, w, h, sizeMm) 及旧 4 参 (x, y, side, sizeMm)）
+  function rebuildRoi(x, y, w, h, sizeMm) {
     if (!state.slide) return;
+    if (arguments.length === 4) {
+      sizeMm = h;
+      h = w;
+    }
+    var rw = Math.round(w), rh = Math.round(h);
     state.roiMode = sizeMm;
     state.roi.x = Math.round(x);
     state.roi.y = Math.round(y);
-    state.roi.side = Math.round(side);
+    state.roi.w = rw;
+    state.roi.h = rh;
+    state.roi.side = rw;
     createRoiBox();
     updateRoiOverlay();
     updateRoiButtons();
     els.saveRoiBtn.disabled = false;
     els.exportBtn.disabled = false;
+  }
+
+  function isViewportFlipped() {
+    if (!viewer || !viewer.viewport) return !!state.flipped;
+    if (typeof viewer.viewport.getFlip === "function") {
+      return !!viewer.viewport.getFlip();
+    }
+    if (typeof viewer.viewport.flipped === "boolean") {
+      return viewer.viewport.flipped;
+    }
+    return !!state.flipped;
+  }
+
+  function viewerContainerWidth(rect) {
+    if (viewer && viewer.viewport && typeof viewer.viewport.getContainerSize === "function") {
+      var sz = viewer.viewport.getContainerSize();
+      if (sz && isFinite(sz.x) && sz.x > 0) return sz.x;
+    }
+    if (rect && isFinite(rect.width) && rect.width > 0) return rect.width;
+    if (viewer && viewer.container && isFinite(viewer.container.clientWidth) && viewer.container.clientWidth > 0) {
+      return viewer.container.clientWidth;
+    }
+    return 0;
+  }
+
+  // OpenSeadragon 5.x 的 viewerElementToImageCoordinates 不自动处理水平镜像；
+  // 镜像态下先做 vx = containerW - vx 再换算，保证拖拽方向与视觉一致。
+  function clientToImageCoords(clientX, clientY) {
+    var rect = getViewerRect();
+    var vx = clientX - rect.left;
+    var vy = clientY - rect.top;
+    if (isViewportFlipped()) {
+      var cw = viewerContainerWidth(rect);
+      if (cw > 0) vx = cw - vx;
+    }
+    return viewer.viewport.viewerElementToImageCoordinates(
+      new OpenSeadragon.Point(vx, vy));
   }
 
   // ---------- ROI 拖拽 ----------
@@ -871,9 +942,7 @@
       pointerId: e.pointerId,
       startRoiX: state.roi.x,
       startRoiY: state.roi.y,
-      startImg: viewer.viewport.viewerElementToImageCoordinates(
-        new OpenSeadragon.Point(e.clientX - getViewerRect().left,
-                                e.clientY - getViewerRect().top)),
+      startImg: clientToImageCoords(e.clientX, e.clientY),
     };
     viewer.setMouseNavEnabled(false);
     roiBox.addEventListener("pointermove", onRoiPointerMove);
@@ -886,18 +955,17 @@
     if (!dragInfo) return;
     e.preventDefault();
     e.stopPropagation();
-    var rect = getViewerRect();
-    var curImg = viewer.viewport.viewerElementToImageCoordinates(
-      new OpenSeadragon.Point(e.clientX - rect.left, e.clientY - rect.top));
+    var curImg = clientToImageCoords(e.clientX, e.clientY);
     var grabX = dragInfo.startImg.x - dragInfo.startRoiX;
     var grabY = dragInfo.startImg.y - dragInfo.startRoiY;
-    var W = state.slide.width, H = state.slide.height, side = state.roi.side;
-    var nx = clamp(Math.round(curImg.x - grabX), 1 - side, W - 1);
-    var ny = clamp(Math.round(curImg.y - grabY), 1 - side, H - 1);
+    var W = state.slide.width, H = state.slide.height;
+    var rw = roiW(), rh = roiH();
+    var nx = clamp(Math.round(curImg.x - grabX), 1 - rw, W - 1);
+    var ny = clamp(Math.round(curImg.y - grabY), 1 - rh, H - 1);
     state.roi.x = nx; state.roi.y = ny;
     viewer.updateOverlay(
       roiBox,
-      viewer.viewport.imageToViewportRectangle(nx, ny, side, side),
+      viewer.viewport.imageToViewportRectangle(nx, ny, rw, rh),
       OpenSeadragon.Placement.TOP_LEFT
     );
     updateRoiBoxLabel();
@@ -926,14 +994,14 @@
     roiBox.removeEventListener("pointerup", onRoiPointerUp);
     roiBox.removeEventListener("pointercancel", onRoiPointerCancel);
     var sx = dragInfo.startRoiX, sy = dragInfo.startRoiY;
-    var side = state.roi.side;
+    var rw = roiW(), rh = roiH();
     dragInfo = null;
     state.roi.x = sx; state.roi.y = sy;
-    if (roiBox && viewer && side > 0) {
+    if (roiBox && viewer && rw > 0 && rh > 0) {
       try {
         viewer.updateOverlay(
           roiBox,
-          viewer.viewport.imageToViewportRectangle(sx, sy, side, side),
+          viewer.viewport.imageToViewportRectangle(sx, sy, rw, rh),
           OpenSeadragon.Placement.TOP_LEFT
         );
       } catch (err) {}
@@ -958,17 +1026,21 @@
       return;
     }
     var r = state.roi;
-    // P2 合同 §5.8：ROI POST 带 slide_id（与 slide 名快照并存；服务端 ID 优先）
+    var rw = Math.round(roiW()), rh = Math.round(roiH());
+    // P2 合同 §5.8：ROI POST 带 slide_id（与 slide 名快照并存；服务端 ID 优先）；
+    // 双轴 MPP（mpp_x != mpp_y）时传成对 w/h，各向同性正方形保留一致 side_px 兼容字段
     var roiBody = {
       slide: state.slide.name,
       type: "rect",
       x: Math.round(r.x),
       y: Math.round(r.y),
+      w: rw,
+      h: rh,
       size_mm: state.roiMode,
-      side_px: Math.round(r.side),
       label: label,
       note: (els.roiNote ? els.roiNote.value : "") || "",
     };
+    if (rw === rh) roiBody.side_px = rw;
     if (state.slide.id) roiBody.slide_id = state.slide.id;
     // §6.3：草稿位置锁随保存落库（POST 可选 geometry_locked）
     if (state.roiGeometryLocked) roiBody.geometry_locked = true;
@@ -992,19 +1064,41 @@
       .catch(function (e) { toast(t("save.fail2", { e: e.message }), "error"); });
   }
 
+  function safeDownloadStem(slide) {
+    var raw = (slide && (slide.originalFilename || slide.displayName || slide.name || slide.id)) || "slide";
+    var stem = String(raw).replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]/g, "_").trim();
+    return stem || "slide";
+  }
+
+  function parseDispositionFilename(headerVal) {
+    if (!headerVal || typeof headerVal !== "string") return "";
+    var star = headerVal.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+    if (star && star[1]) {
+      try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, "")); } catch (e) {}
+    }
+    var m = headerVal.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i);
+    return ((m && (m[1] || m[2])) || "").trim();
+  }
+
   // ---------- 导出图片（裁剪） ----------
   function exportCrop() {
     if (!state.slide || state.roiMode == null) return;
     var r = state.roi;
-    var name = state.slide.name;
+    var rw = Math.round(roiW()), rh = Math.round(roiH());
+    var slideSnap = {
+      id: state.slide.id,
+      name: state.slide.name,
+      displayName: state.slide.displayName,
+      originalFilename: state.slide.originalFilename,
+    };
     // P2 合同 §5.8：crop 走 /s/<t>/api/slides/<slide_id>/crop（ID 通道）；
     // 列表缺 slide_id 时按名回落旧端点
     var token = (state.channelCtrl && state.channelCtrl.isMultichannel())
       ? state.channelCtrl.getToken() : null;
     var multi = !!token;
-    var url = shareRestBase(state.slide.id || name) +
+    var url = shareRestBase(state.slide.id || state.slide.name) +
       "/crop?x=" + Math.round(r.x) + "&y=" + Math.round(r.y) +
-      "&w=" + Math.round(r.side) + "&h=" + Math.round(r.side) +
+      "&w=" + rw + "&h=" + rh +
       (multi ? "&render=" + encodeURIComponent(token) : "");
     var fp8 = ((state.channelCtrl && state.channelCtrl.getFingerprint()) || "").slice(0, 8);
 
@@ -1019,14 +1113,17 @@
             throw new Error(j.error || (t("export.fail") + " " + res.status));
           });
         }
-        return res.blob();
+        var disp = (res.headers && typeof res.headers.get === "function")
+          ? parseDispositionFilename(res.headers.get("Content-Disposition")) : "";
+        return res.blob().then(function (blob) { return { blob: blob, disp: disp }; });
       })
-      .then(function (blob) {
-        var stem = name.replace(/\.[^.]+$/, "");
-        // 与后端 Content-Disposition 同形：多通道带 fp 前 8 位（§4.4）
-        var fname = stem + "_" + state.roiMode + "mm_x" + Math.round(r.x) +
+      .then(function (pack) {
+        var blob = pack.blob;
+        var stem = safeDownloadStem(slideSnap);
+        // 优先使用服务端安全文件名，否则按兜底 stem（无旧别名 id-only 切片不再对 null 调 replace）
+        var fname = pack.disp || (stem + "_" + state.roiMode + "mm_x" + Math.round(r.x) +
           "_y" + Math.round(r.y) +
-          (multi && fp8 ? "_fp" + fp8 : "") + ".png";
+          (multi && fp8 ? "_fp" + fp8 : "") + ".png");
         var a = document.createElement("a");
         var objUrl = URL.createObjectURL(blob);
         a.href = objUrl;
@@ -1054,18 +1151,21 @@
     state.mppX = v;
     if (state.slide) {
       state.slide.mppX = v;
+      state.slide.mppY = v;
       state.slide.mppSource = "manual";
     }
     if (state.roiMode != null) {
-      var newSide = roiSide(state.roiMode);
+      var dims = roiDims(state.roiMode);
       var W = state.slide.width, H = state.slide.height;
-      var cx = state.roi.x + state.roi.side / 2;
-      var cy = state.roi.y + state.roi.side / 2;
-      var x = clamp(Math.round(cx - newSide / 2), 1 - newSide, W - 1);
-      var y = clamp(Math.round(cy - newSide / 2), 1 - newSide, H - 1);
+      var cx = state.roi.x + roiW() / 2;
+      var cy = state.roi.y + roiH() / 2;
+      var x = clamp(Math.round(cx - dims.w / 2), 1 - dims.w, W - 1);
+      var y = clamp(Math.round(cy - dims.h / 2), 1 - dims.h, H - 1);
       state.roi.x = x;
       state.roi.y = y;
-      state.roi.side = newSide;
+      state.roi.w = dims.w;
+      state.roi.h = dims.h;
+      state.roi.side = dims.w;
       updateRoiOverlay();
     }
     updateMppSetterVisibility();
@@ -1098,7 +1198,13 @@
     if (!viewer || !viewer.viewport) return { x: 0, y: 0 };
     var p = viewer.viewport.imageToViewerElementCoordinates(
       new OpenSeadragon.Point(ix, iy));
-    return { x: p.x, y: p.y };
+    var x = p.x;
+    if (isViewportFlipped()) {
+      var cw = viewerContainerWidth(viewer.container && viewer.container.getBoundingClientRect
+        ? viewer.container.getBoundingClientRect() : null);
+      if (cw > 0) x = cw - x;
+    }
+    return { x: x, y: p.y };
   }
 
   function redrawAnnoCanvas(viewMoving) {
@@ -2080,7 +2186,7 @@
     var key;
     if (it) {
       key = "item:" + it.index + "|" + (it.type || "rect") + "|" + Number(it.ts || 0);
-    } else if (rectModeActive() && state.roi.side > 0) {
+    } else if (rectModeActive() && roiW() > 0 && roiH() > 0) {
       key = "draft";
     } else {
       key = null;
@@ -2129,7 +2235,7 @@
     el.innerHTML = "";
     // §6.1 临时框形态：无选中且矩形草稿存在 → [保存为标记] [锁定位置] [⋯]
     if (!editItem) {
-      if (rectModeActive() && state.roi.side > 0) {
+      if (rectModeActive() && roiW() > 0 && roiH() > 0) {
         el.appendChild(annoToolbarButton("aot-save", t("anno.toolbar.save"),
           t("anno.toolbar.save.tip"), function () { saveRoi(); },
           els.saveRoiBtn && els.saveRoiBtn.disabled));
@@ -2291,8 +2397,8 @@
     var bb;
     if (editItem) {
       bb = itemScreenBBox(editItem);
-    } else if (rectModeActive() && state.roi.side > 0) {
-      var q = AG.rectQuad(state.roi.x, state.roi.y, state.roi.side, state.roi.side,
+    } else if (rectModeActive() && roiW() > 0 && roiH() > 0) {
+      var q = AG.rectQuad(state.roi.x, state.roi.y, roiW(), roiH(),
                           imgToCanvas);
       bb = AG.quadBBox(q);
     } else {
@@ -2699,9 +2805,7 @@
   }
 
   function screenToImg(e) {
-    var rect = viewer.container.getBoundingClientRect();
-    var p = viewer.viewport.viewerElementToImageCoordinates(
-      new OpenSeadragon.Point(e.clientX - rect.left, e.clientY - rect.top));
+    var p = clientToImageCoords(e.clientX, e.clientY);
     return { x: Math.round(p.x), y: Math.round(p.y) };
   }
   function screenPt(e) {
@@ -3066,9 +3170,9 @@
     }
     side = Math.max(side, 1);
     var pad = side * 0.2;
-    // rect 用 rebuildRoi 重建选区框（仅正方形预设可选回）；非正方形仅定位
-    if (typ === "rect" && rectItemW(r) === rectItemH(r)) {
-      rebuildRoi(r.x, r.y, rectItemW(r), r.size_mm);
+    // rect 预设（含各向异性 MPP 下 w!=h 但带 size_mm 预设）用 rebuildRoi 重建选区框
+    if (typ === "rect" && (rectItemW(r) === rectItemH(r) || Number(r.size_mm) > 0)) {
+      rebuildRoi(r.x, r.y, rectItemW(r), rectItemH(r), r.size_mm);
     }
     try {
       var rect = viewer.viewport.imageToViewportRectangle(

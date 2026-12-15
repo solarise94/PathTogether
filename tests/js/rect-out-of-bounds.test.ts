@@ -1052,6 +1052,396 @@ describe("分享页 static/share.js 超框交互、导出与 buildEditGeom", () 
 		for (let i = 0; i < 12; i++) await Promise.resolve();
 		expect(cropUrls.some((u) => u.includes("x=225&y=-97&w=650&h=780"))).toBe(true);
 	});
+
+	it("Major 回归：custom 分享点击 400×400 px (size_mm=0) 列表项恢复精确草稿框并启用导出且不误高亮预设（preset_only 下保存钮保持禁用）", async () => {
+		const i18n = loadI18nDicts();
+		const doc = fakeDoc();
+		const viewerEl = doc.getElementById("viewer");
+		const overlays = new Map<unknown, { element: unknown; location: unknown }>();
+		const viewer = {
+			container: viewerEl,
+			canvas: fakeEl("osd-canvas", "div", doc),
+			currentOverlays: [] as Array<{ element: unknown; location: unknown }>,
+			addHandler() {},
+			removeHandler() {},
+			open() {},
+			setMouseNavEnabled() {},
+			getOverlayById: (el: unknown) => overlays.get(el) || null,
+			addOverlay: (o: { element: unknown; location: unknown }) => {
+				overlays.set(o.element, o);
+				viewer.currentOverlays.push(o);
+			},
+			updateOverlay: (el: unknown, loc: unknown) => overlays.set(el, { element: el, location: loc }),
+			removeOverlay: (el: unknown) => overlays.delete(el),
+			viewport: {
+				getCenter: () => ({ x: 0.5, y: 0.5 }),
+				viewportToImageCoordinates: () => ({ x: 550, y: 292.5 }),
+				imageToViewportRectangle: (x: number, y: number, w: number, h: number) => ({ x, y, width: w, height: h }),
+				viewerElementToImageCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				imageToViewerElementCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				getContainerSize: () => ({ x: 1000, y: 700 }),
+				getFlip: () => false,
+				toggleFlip() {},
+				setRotation() {},
+				fitBounds() {},
+				goHome() {},
+			},
+		};
+
+		const cropUrls: string[] = [];
+		const savedRois = [
+			{
+				index: 0,
+				annotation_id: "ann_custom_400",
+				token: "tok_custom_reopen",
+				slide: "custom-slide.tif",
+				slide_id: "sld_custom_reopen",
+				type: "rect",
+				x: 120,
+				y: 80,
+				w: 400,
+				h: 400,
+				side_px: 400,
+				size_mm: 0,
+				label: "自定义400方框",
+				source: "me",
+				ts: 1700000100,
+			},
+			{
+				index: 1,
+				annotation_id: "ann_custom_nonsq",
+				token: "tok_custom_reopen",
+				slide: "custom-slide.tif",
+				slide_id: "sld_custom_reopen",
+				type: "rect",
+				x: 50,
+				y: 60,
+				w: 500,
+				h: 300,
+				size_mm: 0,
+				label: "自定义非方形",
+				source: "me",
+				ts: 1700000200,
+			},
+		];
+		const fetchImpl = vi.fn((url: string) => {
+			const u = String(url);
+			if (u.endsWith("/api/slides")) {
+				return Promise.resolve({
+					ok: true, status: 200,
+					json: () => Promise.resolve([{
+						slide_id: "sld_custom_reopen",
+						name: "custom-slide.tif",
+						display_name: "自定义样本",
+						original_filename: "custom-slide.tif",
+						width: 1100, height: 800,
+						mpp_x: 10, mpp_y: 10,
+						mpp_source: "metadata",
+						exists: true,
+					}]),
+				});
+			}
+			if (u.endsWith("/api/config")) {
+				return Promise.resolve({
+					ok: true, status: 200,
+					json: () => Promise.resolve({ roi_sizes: [6, 6.5], rect_policy: "custom" }),
+				});
+			}
+			if (u.endsWith("/api/rois")) {
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(savedRois) });
+			}
+			if (u.includes("/crop")) {
+				cropUrls.push(u);
+				return Promise.resolve({
+					ok: true, status: 200,
+					headers: { get: () => null },
+					blob: () => Promise.resolve(new Blob(["png"])),
+				});
+			}
+			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+		}) as unknown as typeof fetch;
+
+		const osd = Object.assign(() => viewer, {
+			Point: class { constructor(public x: number, public y: number) {} },
+			Placement: { TOP_LEFT: 1 },
+			OverlayRotationMode: { BOUNDING_BOX: 2 },
+		});
+		const loc = { href: "http://local/s/tok_custom_reopen", pathname: "/s/tok_custom_reopen" };
+		const w: Record<string, unknown> = {
+			HP_I18N: i18n,
+			HP_ViewerCore: { create: () => viewer },
+			__SHARE_TOKEN__: "tok_custom_reopen",
+			OpenSeadragon: osd,
+			URL: { createObjectURL: () => "blob:custom", revokeObjectURL() {} },
+			fetch: fetchImpl,
+			location: loc,
+			devicePixelRatio: 1,
+			innerWidth: 1280,
+			innerHeight: 900,
+			addEventListener() {},
+			removeEventListener() {},
+			requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+			setTimeout: (fn: () => void) => fn(),
+			clearTimeout() {},
+		};
+		new Function("window", geoSrc)(w);
+		(globalThis as Record<string, unknown>).OpenSeadragon = osd;
+		(globalThis as Record<string, unknown>).HP_ViewerCore = w.HP_ViewerCore;
+		(globalThis as Record<string, unknown>).document = doc;
+		(globalThis as Record<string, unknown>).window = w;
+		(globalThis as Record<string, unknown>).fetch = fetchImpl;
+		(globalThis as Record<string, unknown>).location = loc;
+		(globalThis as Record<string, unknown>).URL = w.URL;
+
+		new Function("window", "document", "fetch", "location", shareSrc)(w, doc, fetchImpl, loc);
+		(doc.docListeners["DOMContentLoaded"] || []).forEach((cb) => cb());
+		for (let i = 0; i < 16; i++) await Promise.resolve();
+
+		const exportBtn = doc.getElementById("export-btn");
+		const saveBtn = doc.getElementById("save-roi-btn");
+		const roi6Btn = doc.getElementById("roi-6");
+		const roi65Btn = doc.getElementById("roi-6-5");
+		expect(exportBtn.disabled).toBe(true);
+
+		// 点击列表中 400×400 px, size_mm=0 的自定义方框 → 恢复精确草稿框并启用导出
+		const panelList = doc.getElementById("roi-panel-list");
+		const firstItem = panelList.children[0] as FakeEl;
+		expect(firstItem).toBeTruthy();
+		(firstItem.querySelector(".ri-info") as FakeEl).dispatch("click");
+
+		const share = w.HP_SHARE as {
+			state: {
+				roiMode: number | null;
+				roiDraftActive: boolean;
+				rectPolicy: string;
+				roi: { x: number; y: number; w: number; h: number };
+			};
+			exportCrop: () => void;
+		};
+		expect(share.state.rectPolicy).toBe("custom");
+		expect(share.state.roiMode).toBeNull();
+		expect(share.state.roiDraftActive).toBe(true);
+		expect(share.state.roi).toMatchObject({ x: 120, y: 80, w: 400, h: 400 });
+		expect(roi6Btn.classList.contains("active")).toBe(false);
+		expect(roi65Btn.classList.contains("active")).toBe(false);
+		expect(exportBtn.disabled).toBe(false);
+		expect(saveBtn.disabled).toBe(false);
+
+		const roiBox = doc.created.filter((e) => e.id === "roi-box").pop() as FakeEl;
+		expect(roiBox).toBeTruthy();
+		const boxLabel = roiBox.querySelector(".roi-label") as FakeEl;
+		expect(boxLabel.textContent).toContain("4.00mm × 4.00mm");
+		expect(boxLabel.textContent).not.toContain("null");
+
+		// 导出传精确 x=120&y=80&w=400&h=400，且文件名不含 nullmm，导出后按钮保持可用
+		let downloaded = "";
+		const origCreate = doc.createElement;
+		doc.createElement = (tag = "div") => {
+			const el = origCreate(tag);
+			if (tag.toLowerCase() === "a") {
+				el.click = () => { downloaded = String((el as Record<string, unknown>).download || ""); };
+			}
+			return el;
+		};
+		share.exportCrop();
+		for (let i = 0; i < 12; i++) await Promise.resolve();
+		expect(cropUrls.some((u) => u.includes("x=120&y=80&w=400&h=400"))).toBe(true);
+		expect(downloaded).toMatch(/^custom-slide_400x400px_x120_y80\.png$/);
+		expect(exportBtn.disabled).toBe(false);
+
+		// 同样支持点击非正方形自定义矩形（500×300）并在 preset_only 下禁保存但不禁导出
+		share.state.rectPolicy = "preset_only";
+		const secondItem = panelList.children[1] as FakeEl;
+		(secondItem.querySelector(".ri-info") as FakeEl).dispatch("click");
+		expect(share.state.roiMode).toBeNull();
+		expect(share.state.roi).toMatchObject({ x: 50, y: 60, w: 500, h: 300 });
+		expect(exportBtn.disabled).toBe(false);
+		expect(saveBtn.disabled).toBe(true);
+	});
+
+	it("Minor 回归：662×795 px (10 / 8.333 MPP) 列表与草稿文案显示双轴实测物理尺寸而非名义 6.5mm，无标尺回退 px", async () => {
+		const i18n = loadI18nDicts();
+		const doc = fakeDoc();
+		const viewerEl = doc.getElementById("viewer");
+		const overlays = new Map<unknown, { element: unknown; location: unknown }>();
+		const viewer = {
+			container: viewerEl,
+			canvas: fakeEl("osd-canvas", "div", doc),
+			currentOverlays: [] as Array<{ element: unknown; location: unknown }>,
+			addHandler() {},
+			removeHandler() {},
+			open() {},
+			setMouseNavEnabled() {},
+			getOverlayById: (el: unknown) => overlays.get(el) || null,
+			addOverlay: (o: { element: unknown; location: unknown }) => {
+				overlays.set(o.element, o);
+				viewer.currentOverlays.push(o);
+			},
+			updateOverlay: (el: unknown, loc: unknown) => overlays.set(el, { element: el, location: loc }),
+			removeOverlay: (el: unknown) => overlays.delete(el),
+			viewport: {
+				getCenter: () => ({ x: 0.5, y: 0.5 }),
+				viewportToImageCoordinates: () => ({ x: 550, y: 292.5 }),
+				imageToViewportRectangle: (x: number, y: number, w: number, h: number) => ({ x, y, width: w, height: h }),
+				viewerElementToImageCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				imageToViewerElementCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				getContainerSize: () => ({ x: 1000, y: 700 }),
+				getFlip: () => false,
+				toggleFlip() {},
+				setRotation() {},
+				fitBounds() {},
+				goHome() {},
+			},
+		};
+
+		const cropUrls: string[] = [];
+		const savedRois = [
+			{
+				index: 0,
+				annotation_id: "ann_tol_662_795",
+				token: "tok_aniso_tol",
+				slide: "aniso-tol.tif",
+				slide_id: "sld_aniso_tol",
+				type: "rect",
+				x: 100,
+				y: -50,
+				w: 662,
+				h: 795,
+				size_mm: 6.5,
+				label: "容差内6.5预设",
+				source: "me",
+				ts: 1700000300,
+			},
+			{
+				index: 1,
+				annotation_id: "ann_noscale_400",
+				token: "tok_aniso_tol",
+				slide: "raster.bmp",
+				slide_id: "sld_noscale",
+				type: "rect",
+				x: 10,
+				y: 20,
+				w: 400,
+				h: 400,
+				size_mm: 0,
+				label: "无标尺方框",
+				source: "me",
+				ts: 1700000400,
+			},
+		];
+		const fetchImpl = vi.fn((url: string) => {
+			const u = String(url);
+			if (u.endsWith("/api/slides")) {
+				return Promise.resolve({
+					ok: true, status: 200,
+					json: () => Promise.resolve([
+						{
+							slide_id: "sld_aniso_tol",
+							name: "aniso-tol.tif",
+							display_name: "各向异性容差样本",
+							original_filename: "aniso-tol.tif",
+							width: 1100, height: 585,
+							mpp_x: 10, mpp_y: 8.333,
+							mpp_source: "metadata",
+							exists: true,
+						},
+						{
+							slide_id: "sld_noscale",
+							name: "raster.bmp",
+							display_name: "普通图片",
+							original_filename: "raster.bmp",
+							width: 1000, height: 800,
+							mpp_x: null, mpp_y: null,
+							mpp_source: "missing",
+							exists: true,
+						},
+					]),
+				});
+			}
+			if (u.endsWith("/api/config")) {
+				return Promise.resolve({
+					ok: true, status: 200,
+					json: () => Promise.resolve({ roi_sizes: [6, 6.5], rect_policy: "preset_only" }),
+				});
+			}
+			if (u.endsWith("/api/rois")) {
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(savedRois) });
+			}
+			if (u.includes("/crop")) {
+				cropUrls.push(u);
+				return Promise.resolve({
+					ok: true, status: 200,
+					headers: { get: () => null },
+					blob: () => Promise.resolve(new Blob(["png"])),
+				});
+			}
+			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+		}) as unknown as typeof fetch;
+
+		const osd = Object.assign(() => viewer, {
+			Point: class { constructor(public x: number, public y: number) {} },
+			Placement: { TOP_LEFT: 1 },
+			OverlayRotationMode: { BOUNDING_BOX: 2 },
+		});
+		const loc = { href: "http://local/s/tok_aniso_tol", pathname: "/s/tok_aniso_tol" };
+		const w: Record<string, unknown> = {
+			HP_I18N: i18n,
+			HP_ViewerCore: { create: () => viewer },
+			__SHARE_TOKEN__: "tok_aniso_tol",
+			OpenSeadragon: osd,
+			URL: { createObjectURL: () => "blob:tol", revokeObjectURL() {} },
+			fetch: fetchImpl,
+			location: loc,
+			devicePixelRatio: 1,
+			innerWidth: 1280,
+			innerHeight: 900,
+			addEventListener() {},
+			removeEventListener() {},
+			requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+			setTimeout: (fn: () => void) => fn(),
+			clearTimeout() {},
+		};
+		new Function("window", geoSrc)(w);
+		(globalThis as Record<string, unknown>).OpenSeadragon = osd;
+		(globalThis as Record<string, unknown>).HP_ViewerCore = w.HP_ViewerCore;
+		(globalThis as Record<string, unknown>).document = doc;
+		(globalThis as Record<string, unknown>).window = w;
+		(globalThis as Record<string, unknown>).fetch = fetchImpl;
+		(globalThis as Record<string, unknown>).location = loc;
+		(globalThis as Record<string, unknown>).URL = w.URL;
+
+		new Function("window", "document", "fetch", "location", shareSrc)(w, doc, fetchImpl, loc);
+		(doc.docListeners["DOMContentLoaded"] || []).forEach((cb) => cb());
+		for (let i = 0; i < 16; i++) await Promise.resolve();
+
+		// 1) 662×795 px @ (10 / 8.333 MPP) 列表文案显示双轴实测 6.62×6.62mm，而非名义 6.5mm
+		const panelList = doc.getElementById("roi-panel-list");
+		const tolItem = panelList.children[0] as FakeEl;
+		const tolSizeSpan = tolItem.querySelector(".rpi-size") as FakeEl;
+		expect(tolSizeSpan.textContent).toContain("6.62×6.62mm");
+		expect(tolSizeSpan.textContent).not.toContain("6.5mm");
+
+		// 2) 无物理标尺条目回退展示 w×h px
+		const noScaleItem = panelList.children[1] as FakeEl;
+		const noScaleSizeSpan = noScaleItem.querySelector(".rpi-size") as FakeEl;
+		expect(noScaleSizeSpan.textContent).toContain("400×400 px");
+
+		// 3) 点击容差内条目仍正确识别 6.5mm 预设高亮并保留精确 662×795 像素尺寸与实测草稿标签
+		(tolItem.querySelector(".ri-info") as FakeEl).dispatch("click");
+		const share = w.HP_SHARE as {
+			state: { roiMode: number | null; roi: { x: number; y: number; w: number; h: number } };
+			exportCrop: () => void;
+		};
+		expect(share.state.roiMode).toBe(6.5);
+		expect(doc.getElementById("roi-6-5").classList.contains("active")).toBe(true);
+		expect(share.state.roi).toMatchObject({ x: 100, y: -50, w: 662, h: 795 });
+		const roiBox = doc.created.filter((e) => e.id === "roi-box").pop() as FakeEl;
+		expect((roiBox.querySelector(".roi-label") as FakeEl).textContent).toContain("6.62mm × 6.62mm");
+
+		share.exportCrop();
+		for (let i = 0; i < 12; i++) await Promise.resolve();
+		expect(cropUrls.some((u) => u.includes("x=100&y=-50&w=662&h=795"))).toBe(true);
+	});
 });
 
 describe("主站回归：旋转/镜像拖拽、锁比例拖柄与 390px 窄屏面板", () => {

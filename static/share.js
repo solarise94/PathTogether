@@ -150,6 +150,8 @@
     slide: null,         // 当前切片 {id,name,width,height,mppX,mppY,mppSource}（P2：id=slide_id）
     mppX: null,
     roiMode: null,
+    roiDraftActive: false, // 是否有活动矩形草稿（与 roiMode 解耦，支持非预设自定义框重开预览与导出）
+    rectPolicy: "preset_only", // 本次分享矩形策略（"preset_only" | "custom"）
     roi: { x: 0, y: 0, w: 0, h: 0, side: 0 },
     rotation: 0,
     flipped: false,      // 是否水平翻转（镜像）
@@ -414,11 +416,17 @@
         if (sizes && sizes.length) {
           state.roiSizes = sizes.map(function (s) { return Number(s); });
         }
+        if (cfg && cfg.rect_policy) {
+          state.rectPolicy = String(cfg.rect_policy);
+        }
       })
       .catch(function () {
         // 失败时保持默认（两者皆可）
       })
-      .then(function () { applyRoiSizeRestriction(); });
+      .then(function () {
+        applyRoiSizeRestriction();
+        if (panelRoisCache) renderRoiPanel(panelRoisCache);
+      });
   }
 
   // 根据允许尺寸禁用/启用 ROI 分段按钮；若当前 roiMode 被禁则退出 ROI。
@@ -438,9 +446,12 @@
     setBtn(els.roi65, 6.5);
     // 同步移动端滑块（disabled 段 + 拇指定位）
     syncRoiSlider();
-    // 若当前 roiMode 被禁则退出 ROI 模式
+    // 若当前预设 roiMode 被禁则退出 ROI 模式；非预设自定义草稿保持导出能力并按策略同步保存钮
     if (state.roiMode != null && (!allowed[state.roiMode] || state.noPhysicalScale)) {
       exitRoi();
+    } else if (hasActiveRoiDraft()) {
+      els.saveRoiBtn.disabled = !canSaveCurrentRoiDraft();
+      if (!editItem && annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
     }
   }
 
@@ -684,6 +695,36 @@
     return (state.roi && (state.roi.h || state.roi.side)) || 0;
   }
 
+  function hasActiveRoiDraft() {
+    return (state.roiDraftActive || state.roiMode != null) && roiW() > 0 && roiH() > 0;
+  }
+
+  function canSaveCurrentRoiDraft() {
+    if (!state.slide || !hasActiveRoiDraft()) return false;
+    if (state.roiMode != null) {
+      var allowed = {};
+      state.roiSizes.forEach(function (s) { allowed[Number(s)] = true; });
+      return !!allowed[Number(state.roiMode)] && !state.noPhysicalScale;
+    }
+    return state.rectPolicy === "custom";
+  }
+
+  function roiSlideHasNoScale(r) {
+    if (!r) return false;
+    if (state.slide && roiMatchesCurrentSlide(r)) {
+      return !!(state.noPhysicalScale || state.slide.mppSource === "missing");
+    }
+    var list = state.slides || [];
+    for (var i = 0; i < list.length; i++) {
+      var cand = list[i];
+      if ((r.slide_id && cand.slide_id && String(cand.slide_id) === String(r.slide_id)) ||
+          (r.slide && cand.name && String(cand.name) === String(r.slide))) {
+        return cand.mpp_source === "missing" || !(Number(cand.mpp_x) > 0);
+      }
+    }
+    return false;
+  }
+
   // 双轴可信 MPP（优先匹配当前打开切片，否则从 state.slides 查找同片元数据）
   function slideMppForRoi(r) {
     if (!r) return null;
@@ -740,32 +781,39 @@
       return null;
     }
     // 无物理标尺（普通图片）不匹配毫米预设
-    if (state.slide && roiMatchesCurrentSlide(r) && state.noPhysicalScale) return null;
+    if (roiSlideHasNoScale(r)) return null;
     var smm = Number(r.size_mm);
     if (smm > 0) {
       for (var j = 0; j < allowed.length; j++) {
         var av = Number(allowed[j]);
         if (Math.abs(smm - av) <= 0.01) return av;
       }
-      if (rectItemW(r) === rectItemH(r)) return smm;
     }
     return null;
   }
 
-  // 矩形列表/标签的真实物理尺寸文案（不再对各向异性预设显示 0mm 或 "0 个点"）
+  // 矩形列表/画布标签的真实物理尺寸文案：
+  // 有可信双轴 MPP 时优先按实测双轴物理尺寸展示（精确命中允许预设如 6.50×6.50 时显示 6.5mm，
+  // 容差内偏移如 662×795 @ 10/8.333 显示实测 6.62×6.62mm）；无物理标尺时回退 w×h px。
   function formatRectSizeText(r) {
     if (!r) return "";
-    var preset = matchSharePresetSizeMm(r);
-    if (preset != null) return preset + "mm";
+    var rw = rectItemW(r), rh = rectItemH(r);
     var phys = rectPhysicalSizeMm(r);
     if (phys) {
-      if (Math.abs(phys.wMm - phys.hMm) <= 0.02) {
-        return Number(phys.wMm.toFixed(2)) + "mm";
+      var wFixed = phys.wMm.toFixed(2);
+      var hFixed = phys.hMm.toFixed(2);
+      var allowed = (state.roiSizes && state.roiSizes.length) ? state.roiSizes : [6, 6.5];
+      for (var i = 0; i < allowed.length; i++) {
+        var v = Number(allowed[i]);
+        if (v > 0 && wFixed === v.toFixed(2) && hFixed === v.toFixed(2)) {
+          return v + "mm";
+        }
       }
-      return phys.wMm.toFixed(2) + "×" + phys.hMm.toFixed(2) + "mm";
+      return wFixed + "×" + hFixed + "mm";
     }
     var smm = Number(r.size_mm);
-    if (smm > 0 && rectItemW(r) === rectItemH(r)) return smm + "mm";
+    if (!roiSlideHasNoScale(r) && smm > 0 && rw === rh) return smm + "mm";
+    if (rw > 0 && rh > 0) return rw + "×" + rh + " px";
     return "";
   }
 
@@ -810,7 +858,7 @@
     var W = state.slide.width, H = state.slide.height;
     var cx, cy;
     var curW = roiW(), curH = roiH();
-    if (state.roiMode != null && curW > 0 && curH > 0) {
+    if (hasActiveRoiDraft()) {
       cx = state.roi.x + curW / 2;
       cy = state.roi.y + curH / 2;
     } else {
@@ -825,22 +873,24 @@
     var y = clamp(Math.round(cy - newH / 2), 1 - newH, H - 1);
 
     state.roiMode = sizeMm;
+    state.roiDraftActive = true;
     state.roi.x = x;
     state.roi.y = y;
     state.roi.w = newW;
     state.roi.h = newH;
     state.roi.side = newW;
 
+    els.saveRoiBtn.disabled = !canSaveCurrentRoiDraft();
+    els.exportBtn.disabled = false;
     createRoiBox();
     updateRoiOverlay();
     updateRoiButtons();
-    els.saveRoiBtn.disabled = false;
-    els.exportBtn.disabled = false;
     updateCtxBar();
   }
 
   function exitRoi() {
     state.roiMode = null;
+    state.roiDraftActive = false;
     state.roiGeometryLocked = false;  // §6.3：草稿锁只对当前草稿有效
     closeAnnoToolbar();
     if (roiBox && viewer && viewer.currentOverlays) {
@@ -928,8 +978,27 @@
     );
     var label = roiBox.querySelector(".roi-label");
     if (label) {
-      label.textContent = state.roiMode + "mm × " + state.roiMode + "mm" +
-        (oob ? " · " + t("roi.oob.hint") : "");
+      var phys = rectPhysicalSizeMm({
+        x: r.x, y: r.y, w: rw, h: rh,
+        slide: state.slide.name, slide_id: state.slide.id,
+      });
+      var szLabel;
+      if (phys) {
+        var wFixed = phys.wMm.toFixed(2);
+        var hFixed = phys.hMm.toFixed(2);
+        if (state.roiMode != null &&
+            wFixed === Number(state.roiMode).toFixed(2) &&
+            hFixed === Number(state.roiMode).toFixed(2)) {
+          szLabel = state.roiMode + "mm × " + state.roiMode + "mm";
+        } else {
+          szLabel = wFixed + "mm × " + hFixed + "mm";
+        }
+      } else if (state.roiMode != null) {
+        szLabel = state.roiMode + "mm × " + state.roiMode + "mm";
+      } else {
+        szLabel = rw + " × " + rh + " px";
+      }
+      label.textContent = szLabel + (oob ? " · " + t("roi.oob.hint") : "");
     }
     if (roiBox.classList) roiBox.classList.toggle("roi-oob", oob);
   }
@@ -961,7 +1030,8 @@
     if (rectModeActive() && roiW() > 0 && roiH() > 0) openAnnoToolbar();
   }
 
-  // 用指定的图像坐标重建 ROI 框（支持 (x, y, w, h, sizeMm) 及旧 4 参 (x, y, side, sizeMm)）
+  // 用指定的图像坐标重建 ROI 草稿框（支持 (x, y, w, h, presetMm) 及旧 4 参 (x, y, side, presetMm)）
+  // presetMm 为匹配到的允许预设档位（6 | 6.5）或 null（非预设自定义像素/矩形草稿态）。
   function rebuildRoi(x, y, w, h, sizeMm) {
     if (!state.slide) return;
     if (arguments.length === 4) {
@@ -969,17 +1039,22 @@
       h = w;
     }
     var rw = Math.round(w), rh = Math.round(h);
-    state.roiMode = sizeMm;
+    if (!(rw > 0) || !(rh > 0)) return;
+    if (state.drawMode) exitDrawMode();
+    var presetMm = (sizeMm != null && isFinite(Number(sizeMm)) && Number(sizeMm) > 0)
+      ? Number(sizeMm) : null;
+    state.roiMode = presetMm;
+    state.roiDraftActive = true;
     state.roi.x = Math.round(x);
     state.roi.y = Math.round(y);
     state.roi.w = rw;
     state.roi.h = rh;
     state.roi.side = rw;
+    els.saveRoiBtn.disabled = !canSaveCurrentRoiDraft();
+    els.exportBtn.disabled = false;
     createRoiBox();
     updateRoiOverlay();
     updateRoiButtons();
-    els.saveRoiBtn.disabled = false;
-    els.exportBtn.disabled = false;
     updateCtxBar();
   }
 
@@ -1105,7 +1180,7 @@
 
   // ---------- 保存选区（rect ROI） ----------
   function saveRoi() {
-    if (!state.slide || state.roiMode == null) return;
+    if (!state.slide || !canSaveCurrentRoiDraft()) return;
     // label 必填校验
     var label = (els.roiLabel.value || "").trim();
     if (!label) {
@@ -1124,7 +1199,7 @@
       y: Math.round(r.y),
       w: rw,
       h: rh,
-      size_mm: state.roiMode,
+      size_mm: state.roiMode != null ? state.roiMode : 0,
       label: label,
       note: (els.roiNote ? els.roiNote.value : "") || "",
     };
@@ -1170,9 +1245,10 @@
 
   // ---------- 导出图片（裁剪） ----------
   function exportCrop() {
-    if (!state.slide || state.roiMode == null) return;
+    if (!state.slide || !hasActiveRoiDraft()) return;
     var r = state.roi;
     var rw = Math.round(roiW()), rh = Math.round(roiH());
+    var presetSnap = state.roiMode;
     var slideSnap = {
       id: state.slide.id,
       name: state.slide.name,
@@ -1209,7 +1285,8 @@
         var blob = pack.blob;
         var stem = safeDownloadStem(slideSnap);
         // 优先使用服务端安全文件名，否则按兜底 stem（无旧别名 id-only 切片不再对 null 调 replace）
-        var fname = pack.disp || (stem + "_" + state.roiMode + "mm_x" + Math.round(r.x) +
+        var sizeTag = presetSnap != null ? (presetSnap + "mm") : (rw + "x" + rh + "px");
+        var fname = pack.disp || (stem + "_" + sizeTag + "_x" + Math.round(r.x) +
           "_y" + Math.round(r.y) +
           (multi && fp8 ? "_fp" + fp8 : "") + ".png");
         var a = document.createElement("a");
@@ -1228,7 +1305,7 @@
       .catch(function (e) { toast(t("export.fail2", { s: e.message }), "error"); })
       .finally(function () {
         els.exportBtn.textContent = originalText;
-        els.exportBtn.disabled = state.roiMode == null;
+        els.exportBtn.disabled = !hasActiveRoiDraft();
       });
   }
 
@@ -1255,6 +1332,8 @@
       state.roi.h = dims.h;
       state.roi.side = dims.w;
       updateRoiOverlay();
+    } else if (hasActiveRoiDraft()) {
+      updateRoiBoxLabel();
     }
     updateMppSetterVisibility();
     toast(t("mpp.set.ok", { v: v }), "success");
@@ -2110,9 +2189,9 @@
     return !!it && itemCanEdit(it) && !itemGeometryLocked(it);
   }
 
-  // 矩形草稿工具是否激活（与 arrow/freehand 互斥）
+  // 矩形草稿工具是否激活（与 arrow/freehand 互斥；含非预设自定义草稿态）
   function rectModeActive() {
-    return state.roiMode != null;
+    return state.roiMode != null || !!state.roiDraftActive;
   }
 
   function consumePointer(e) {
@@ -3273,13 +3352,13 @@
     }
     side = Math.max(side, 1);
     var pad = side * 0.2;
-    // rect 预设（含各向异性 MPP 下 w!=h 且历史记录 size_mm==0）按双轴 MPP 识别预设并恢复草稿框与导出钮
+    // 任意有效矩形（含 size_mm=0 的自定义像素方框、非正方形矩形及各向异性预设）点击列表跳转均恢复精确 x/y/w/h 草稿以支持预览与导出；
+    // 预设档位识别与草稿恢复解耦：匹配允许预设时同步高亮对应 6/6.5mm 按钮，不匹配时进入非预设草稿态（不报错、不强改宽高）。
     if (typ === "rect") {
-      var presetMm = matchSharePresetSizeMm(r);
-      if (presetMm != null) {
-        rebuildRoi(r.x, r.y, rectItemW(r), rectItemH(r), presetMm);
-      } else if (!state.noPhysicalScale && Number(r.size_mm) > 0 && rectItemW(r) === rectItemH(r)) {
-        rebuildRoi(r.x, r.y, rectItemW(r), rectItemH(r), Number(r.size_mm));
+      var rw = rectItemW(r), rh = rectItemH(r);
+      if (rw > 0 && rh > 0) {
+        var presetMm = matchSharePresetSizeMm(r);
+        rebuildRoi(r.x, r.y, rw, rh, presetMm);
       }
     }
     try {
@@ -3304,7 +3383,7 @@
   // ROI 模式或箭头/描图绘制模式任一激活时，显示底部主栏上方的上下文条
   // （标记人/备注输入 + 保存选区/导出）。桌面端不受影响（display:contents）。
   function updateCtxBar() {
-    var on = state.roiMode != null || state.drawMode != null;
+    var on = hasActiveRoiDraft() || state.drawMode != null;
     document.body.classList.toggle("ctx-on", on);
   }
 

@@ -390,6 +390,8 @@
         }
         // P2：默认打开首选切片的操作键（slide_id；列表缺 id 回落名）
         openSlide(shareSlideKey(state.slides[0]));
+        // loadRoiPanel 可能早于 loadSlides 返回：切片 MPP 就绪后按双轴 MPP 刷新列表物理尺寸
+        if (panelRoisCache) renderRoiPanel(panelRoisCache);
       })
       .catch(function (e) {
         if (e.message !== "invalid") toast(t("share.load.fail", { e: e }), "error");
@@ -682,6 +684,91 @@
     return (state.roi && (state.roi.h || state.roi.side)) || 0;
   }
 
+  // 双轴可信 MPP（优先匹配当前打开切片，否则从 state.slides 查找同片元数据）
+  function slideMppForRoi(r) {
+    if (!r) return null;
+    var s = null;
+    if (state.slide && roiMatchesCurrentSlide(r)) {
+      if (state.noPhysicalScale || state.slide.mppSource === "missing") return null;
+      var curMx = Number(state.mppX || state.slide.mppX);
+      var curMy = Number(state.slide.mppY || curMx);
+      if (curMx > 0 && curMy > 0) return { mx: curMx, my: curMy };
+      return null;
+    }
+    var list = state.slides || [];
+    for (var i = 0; i < list.length; i++) {
+      var cand = list[i];
+      if ((r.slide_id && cand.slide_id && String(cand.slide_id) === String(r.slide_id)) ||
+          (r.slide && cand.name && String(cand.name) === String(r.slide))) {
+        s = cand;
+        break;
+      }
+    }
+    if (!s || s.mpp_source === "missing") return null;
+    var mx = Number(s.mpp_x);
+    var my = Number(s.mpp_y || mx);
+    if (mx > 0 && my > 0) return { mx: mx, my: my };
+    return null;
+  }
+
+  // 矩形的真实物理尺寸（双轴 MPP 反算，单位 mm）
+  function rectPhysicalSizeMm(r) {
+    var w = rectItemW(r), h = rectItemH(r);
+    if (!(w > 0) || !(h > 0)) return null;
+    var mpp = slideMppForRoi(r);
+    if (!mpp) return null;
+    return {
+      wMm: (w * mpp.mx) / 1000,
+      hMm: (h * mpp.my) / 1000,
+    };
+  }
+
+  // 判断矩形是否匹配本次分享允许的物理正方形预设档位（支持各向异性 MPP 下 w != h）
+  function matchSharePresetSizeMm(r) {
+    if (!r || (r.type && r.type !== "rect")) return null;
+    var allowed = (state.roiSizes && state.roiSizes.length) ? state.roiSizes : [6, 6.5];
+    var phys = rectPhysicalSizeMm(r);
+    if (phys) {
+      for (var i = 0; i < allowed.length; i++) {
+        var v = Number(allowed[i]);
+        if (!(v > 0)) continue;
+        var tol = Math.max(v * 0.02, 0.01);
+        if (Math.abs(phys.wMm - v) <= tol && Math.abs(phys.hMm - v) <= tol) {
+          return v;
+        }
+      }
+      return null;
+    }
+    // 无物理标尺（普通图片）不匹配毫米预设
+    if (state.slide && roiMatchesCurrentSlide(r) && state.noPhysicalScale) return null;
+    var smm = Number(r.size_mm);
+    if (smm > 0) {
+      for (var j = 0; j < allowed.length; j++) {
+        var av = Number(allowed[j]);
+        if (Math.abs(smm - av) <= 0.01) return av;
+      }
+      if (rectItemW(r) === rectItemH(r)) return smm;
+    }
+    return null;
+  }
+
+  // 矩形列表/标签的真实物理尺寸文案（不再对各向异性预设显示 0mm 或 "0 个点"）
+  function formatRectSizeText(r) {
+    if (!r) return "";
+    var preset = matchSharePresetSizeMm(r);
+    if (preset != null) return preset + "mm";
+    var phys = rectPhysicalSizeMm(r);
+    if (phys) {
+      if (Math.abs(phys.wMm - phys.hMm) <= 0.02) {
+        return Number(phys.wMm.toFixed(2)) + "mm";
+      }
+      return phys.wMm.toFixed(2) + "×" + phys.hMm.toFixed(2) + "mm";
+    }
+    var smm = Number(r.size_mm);
+    if (smm > 0 && rectItemW(r) === rectItemH(r)) return smm + "mm";
+    return "";
+  }
+
   function toggleRoi(sizeMm) {
     if (!state.slide) { toast(t("roi.need.slide"), "error"); return; }
     // 本次分享不允许该尺寸 → 直接拒绝（按钮亦为禁用态）
@@ -893,6 +980,7 @@
     updateRoiButtons();
     els.saveRoiBtn.disabled = false;
     els.exportBtn.disabled = false;
+    updateCtxBar();
   }
 
   function isViewportFlipped() {
@@ -1328,7 +1416,7 @@
     if (typ === "rect") {
       var bbox = drawRectQuad(it, color, selected);
       if (lbl && bbox) {
-        var szTxt = (it.size_mm > 0 && rectItemW(it) === rectItemH(it)) ? (it.size_mm + "mm") : "";
+        var szTxt = formatRectSizeText(it);
         if (selected && state.slide &&
             isRectOutOfBounds({ x: it.x, y: it.y, w: rectItemW(it), h: rectItemH(it) },
                               state.slide.width, state.slide.height)) {
@@ -1938,10 +2026,17 @@
     var body = { note: noteVal };
     if (geomChanged) body.geom = geom;
     if (Number(it.revision) > 0) body.expected_revision = Number(it.revision);
-    // rect 的 size_mm 前端重算（仅真正方形的兼容展示字段）
-    if (geomChanged && (it.type || "rect") === "rect" && geom.w === geom.h &&
-        state.mppX && state.mppX > 0) {
-      body.geom.size_mm = Math.round(geom.w * state.mppX / 1000 * 100) / 100;
+    // rect 的 size_mm 前端重算（优先按双轴可信 MPP 匹配预设档位，兼容各向异性 MPP）
+    if (geomChanged && (it.type || "rect") === "rect") {
+      var matchedPreset = matchSharePresetSizeMm({
+        type: "rect", x: geom.x, y: geom.y, w: geom.w, h: geom.h,
+        slide: it.slide, slide_id: it.slide_id,
+      });
+      if (matchedPreset != null) {
+        body.geom.size_mm = matchedPreset;
+      } else if (geom.w === geom.h && state.mppX && state.mppX > 0 && !state.noPhysicalScale) {
+        body.geom.size_mm = Math.round(geom.w * state.mppX / 1000 * 100) / 100;
+      }
     }
     fetch(roiOpUrl(it), {
       method: "PATCH",
@@ -2943,14 +3038,17 @@
       .catch(function (e) { toast(e.message, "error"); });
   }
 
+  var panelRoisCache = null;
+
   function renderRoiPanel(rois) {
-    els.panelToggle.textContent = t("share.roi.count.toggle", { n: rois.length });
-    if (rois.length === 0) {
+    panelRoisCache = rois || [];
+    els.panelToggle.textContent = t("share.roi.count.toggle", { n: panelRoisCache.length });
+    if (panelRoisCache.length === 0) {
       els.panelList.innerHTML = '<div class="roi-panel-empty">' + esc(t("share.roi.panel.empty")) + "</div>";
       return;
     }
     els.panelList.innerHTML = "";
-    rois.forEach(function (r, i) {
+    panelRoisCache.forEach(function (r, i) {
       var item = document.createElement("div");
       item.className = "roi-panel-item";
 
@@ -2978,9 +3076,14 @@
       // 尺寸/坐标摘要
       var szEl = document.createElement("span");
       szEl.className = "rpi-size";
-      if (typ === "rect" && r.size_mm > 0 && rectItemW(r) === rectItemH(r)) szEl.textContent = " · " + r.size_mm + "mm";
-      else if (typ === "arrow") szEl.textContent = " · (" + r.x1 + "," + r.y1 + ")";
-      else szEl.textContent = " · " + t("anno.free.points", { n: (r.points ? r.points.length : 0) });
+      if (typ === "rect") {
+        var rectSz = formatRectSizeText(r);
+        if (rectSz) szEl.textContent = " · " + rectSz;
+      } else if (typ === "arrow") {
+        szEl.textContent = " · (" + r.x1 + "," + r.y1 + ")";
+      } else {
+        szEl.textContent = " · " + t("anno.free.points", { n: (r.points ? r.points.length : 0) });
+      }
       title.appendChild(szEl);
       // §6.3：锁定标记给锁徽章
       if (itemGeometryLocked(r)) {
@@ -3170,9 +3273,14 @@
     }
     side = Math.max(side, 1);
     var pad = side * 0.2;
-    // rect 预设（含各向异性 MPP 下 w!=h 但带 size_mm 预设）用 rebuildRoi 重建选区框
-    if (typ === "rect" && (rectItemW(r) === rectItemH(r) || Number(r.size_mm) > 0)) {
-      rebuildRoi(r.x, r.y, rectItemW(r), rectItemH(r), r.size_mm);
+    // rect 预设（含各向异性 MPP 下 w!=h 且历史记录 size_mm==0）按双轴 MPP 识别预设并恢复草稿框与导出钮
+    if (typ === "rect") {
+      var presetMm = matchSharePresetSizeMm(r);
+      if (presetMm != null) {
+        rebuildRoi(r.x, r.y, rectItemW(r), rectItemH(r), presetMm);
+      } else if (!state.noPhysicalScale && Number(r.size_mm) > 0 && rectItemW(r) === rectItemH(r)) {
+        rebuildRoi(r.x, r.y, rectItemW(r), rectItemH(r), Number(r.size_mm));
+      }
     }
     try {
       var rect = viewer.viewport.imageToViewportRectangle(

@@ -1214,10 +1214,14 @@ def add_roi(token, slide, label, type="rect", size_mm=0.0, shared=False, note=""
         conn.close()
 
 
-def update_roi(token, index, geom=None, note=None, expected_revision=None):
+def update_roi(token, index, geom=None, note=None, expected_revision=None,
+               geom_validator=None):
     """更新该 token 下第 index 条 roi 的几何与/或备注。返回更新后的 dict 或 False。
 
     expected_revision（CAS）：提供且与当前 revision 不符 → 抛 RevisionConflict。
+    geom_validator（可选）：在 FOR UPDATE 行锁内对实际合并并归一化后的最终几何
+    执行边界/策略校验（如人工矩形交集、非矩形严格图内、分享 preset），校验失败
+    抛异常回滚事务，消除并发局部 PATCH 的 TOCTOU 竞态。
     修改前 append history 快照（上限 20）。
     """
     if geom is not None and not isinstance(geom, dict):
@@ -1270,6 +1274,8 @@ def update_roi(token, index, geom=None, note=None, expected_revision=None):
                     else:
                         norm_g = _validate_geom(orig_type, geom_full)
                     norm_g["type"] = orig_type
+                    if geom_validator is not None:
+                        geom_validator(orig_type, norm_g, roi)
                     roi.update(norm_g)
                     # 升级 C：v1→v2 升级（成对 w/h）且新几何非正方形时，清掉
                     # 遗留 side_px——非正方形不得保留 max/min 冒充的旧几何字段。
@@ -1578,8 +1584,12 @@ def restore_roi(annotation_id, expected_revision=None):
 
 
 def update_roi_by_annotation_id(annotation_id, geom=None, note=None,
-                                expected_revision=None):
-    """按稳定 annotation_id 更新几何/备注（CAS 同 update_roi）。"""
+                                expected_revision=None, geom_validator=None):
+    """按稳定 annotation_id 更新几何/备注（CAS 同 update_roi）。
+
+    geom_validator（可选）：在 FOR UPDATE 行锁内对实际合并后的最终几何执行边界/
+    策略校验后再写入，彻底消除并发局部 PATCH 合成零交集等 TOCTOU 竞态。
+    """
     if not annotation_id:
         raise ValueError("缺少 annotation_id")
     if geom is not None and not isinstance(geom, dict):
@@ -1628,6 +1638,8 @@ def update_roi_by_annotation_id(annotation_id, geom=None, note=None,
                     else:
                         norm_g = _validate_geom(orig_type, geom_full)
                     norm_g["type"] = orig_type
+                    if geom_validator is not None:
+                        geom_validator(orig_type, norm_g, roi)
                     roi.update(norm_g)
                     if orig_type == "rect" \
                             and norm_g.get("geometry_version") == 2 \

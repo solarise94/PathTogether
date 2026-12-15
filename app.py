@@ -2141,8 +2141,14 @@ def _resolve_slide_ref_pair(slide_id=None, name=None):
 
 
 def _slide_cache_key(desc):
-    return _slide_cache_key_for(
-        desc.slide_id, desc.legacy_filename or desc.original_filename)
+    sid = getattr(desc, "slide_id", None)
+    hint = (getattr(desc, "legacy_filename", None)
+            or getattr(desc, "original_filename", None))
+    if isinstance(sid, str) and sid.strip():
+        return _slide_cache_key_for(sid, hint)
+    if isinstance(hint, str) and hint.strip():
+        return hint
+    return os.path.abspath(os.fspath(_desc_path(desc)))
 
 
 def _desc_path(desc):
@@ -2607,6 +2613,10 @@ def _parse_rect_request_geom(body):
         # NaN/Infinity 不在此过滤：交由 _validate_annotation_rect 统一产出
         # 「需为有限数值」的可修正错误（与旧实现报错口径一致）
         return f
+
+    for _k in ("x", "y", "w", "h", "width_px", "height_px", "side_px"):
+        if _k in body and body[_k] is None:
+            return None, None, None, None, None, ("几何参数需为数值（%s=None 非法）" % _k)
 
     x = _num("x")
     y = _num("y")
@@ -29186,20 +29196,22 @@ def api_annotation_patch_by_id(annotation_id):
                slide=updated.get("slide"))
     if "geom" in body or "note" in body:
         geom = body.get("geom")
+        geom_validator = None
         if geom is not None:
             roi_type = roi.get("type") or "rect"
             roi_desc = _desc_for_roi(roi)
+            slide_w, slide_h = _call_annotation_slide_bounds(
+                roi.get("slide") or "", desc=roi_desc)
+            req_bounds = _should_require_slide_bounds(roi_desc)
             if roi_type == "rect":
                 try:
                     eff = share_shared._effective_rect_geometry(roi, geom)
                 except ValueError as e:
                     return jsonify(error=str(e)), 400
-                slide_w, slide_h = _call_annotation_slide_bounds(
-                    roi.get("slide") or "", desc=roi_desc)
                 msg = share_shared._validate_rect_bounds(
                     eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
                     allow_partial_oob=True,
-                    require_bounds=_should_require_slide_bounds(roi_desc))
+                    require_bounds=req_bounds)
                 if msg:
                     return jsonify(error=msg), 400
             elif roi_type in ("arrow", "freehand", "polygon"):
@@ -29207,19 +29219,38 @@ def api_annotation_patch_by_id(annotation_id):
                     norm_nr = share_shared._validate_geom(roi_type, geom)
                 except ValueError as e:
                     return jsonify(error=str(e)), 400
-                slide_w, slide_h = _call_annotation_slide_bounds(
-                    roi.get("slide") or "", desc=roi_desc)
                 msg = share_shared._validate_non_rect_bounds(
                     roi_type, norm_nr, slide_w, slide_h,
-                    require_bounds=_should_require_slide_bounds(roi_desc))
+                    require_bounds=req_bounds)
                 if msg:
                     return jsonify(error=msg), 400
+
+            def _validate_in_lock(orig_type, norm_g, _cur_roi):
+                if orig_type == "rect":
+                    rw = (norm_g.get("w") if norm_g.get("w") is not None
+                          else norm_g.get("side_px"))
+                    rh = (norm_g.get("h") if norm_g.get("h") is not None
+                          else norm_g.get("side_px"))
+                    err_msg = share_shared._validate_rect_bounds(
+                        norm_g["x"], norm_g["y"], rw, rh, slide_w, slide_h,
+                        allow_partial_oob=True, require_bounds=req_bounds)
+                    if err_msg:
+                        raise ValueError(err_msg)
+                elif orig_type in ("arrow", "freehand", "polygon"):
+                    err_msg = share_shared._validate_non_rect_bounds(
+                        orig_type, norm_g, slide_w, slide_h,
+                        require_bounds=req_bounds)
+                    if err_msg:
+                        raise ValueError(err_msg)
+
+            geom_validator = _validate_in_lock
         try:
             updated = share_store.update_roi_by_annotation_id(
                 annotation_id, geom=geom, note=body.get("note"),
                 # 锁切换先行 bump revision → 链式 CAS 用新 revision
                 expected_revision=(updated.get("revision")
-                                   if updated is not None else expected))
+                                   if updated is not None else expected),
+                geom_validator=geom_validator)
         except share_store.AnnotationLocked as e:
             return _annotation_locked_response(e)
         except share_store.RevisionConflict as e:
@@ -29495,24 +29526,26 @@ def api_annotation_set_shared(token, index):
     if "geom" in body or "note" in body:
         geom = body.get("geom")
         note = body.get("note")
+        geom_validator = None
         # 升级 C（§6.3-4）：rect 几何更新入口先做生效几何合并与真实切片
-        # 边界校验；旧客户端只给 side_px 编辑 v2 非正方形在此拒绝。
+        # 边界校验，并在 FOR UPDATE 行锁内对实际合并几何复核，消除并发 TOCTOU 竞态。
         if geom is not None:
             roi_for_geom = roi  # 绑定已解析行（不按 index 重读）
             if roi_for_geom is not None:
                 roi_type = roi_for_geom.get("type") or "rect"
                 roi_desc = _desc_for_roi(roi_for_geom)
+                slide_w, slide_h = _call_annotation_slide_bounds(
+                    roi_for_geom.get("slide") or "", desc=roi_desc)
+                req_bounds = _should_require_slide_bounds(roi_desc)
                 if roi_type == "rect":
                     try:
                         eff = share_shared._effective_rect_geometry(roi_for_geom, geom)
                     except ValueError as e:
                         return jsonify(error=str(e)), 400
-                    slide_w, slide_h = _call_annotation_slide_bounds(
-                        roi_for_geom.get("slide") or "", desc=roi_desc)
                     msg = share_shared._validate_rect_bounds(
                         eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
                         allow_partial_oob=True,
-                        require_bounds=_should_require_slide_bounds(roi_desc))
+                        require_bounds=req_bounds)
                     if msg:
                         return jsonify(error=msg), 400
                 elif roi_type in ("arrow", "freehand", "polygon"):
@@ -29520,18 +29553,37 @@ def api_annotation_set_shared(token, index):
                         norm_nr = share_shared._validate_geom(roi_type, geom)
                     except ValueError as e:
                         return jsonify(error=str(e)), 400
-                    slide_w, slide_h = _call_annotation_slide_bounds(
-                        roi_for_geom.get("slide") or "", desc=roi_desc)
                     msg = share_shared._validate_non_rect_bounds(
                         roi_type, norm_nr, slide_w, slide_h,
-                        require_bounds=_should_require_slide_bounds(roi_desc))
+                        require_bounds=req_bounds)
                     if msg:
                         return jsonify(error=msg), 400
+
+                def _validate_in_lock_idx(orig_type, norm_g, _cur_roi):
+                    if orig_type == "rect":
+                        rw = (norm_g.get("w") if norm_g.get("w") is not None
+                              else norm_g.get("side_px"))
+                        rh = (norm_g.get("h") if norm_g.get("h") is not None
+                              else norm_g.get("side_px"))
+                        err_msg = share_shared._validate_rect_bounds(
+                            norm_g["x"], norm_g["y"], rw, rh, slide_w, slide_h,
+                            allow_partial_oob=True, require_bounds=req_bounds)
+                        if err_msg:
+                            raise ValueError(err_msg)
+                    elif orig_type in ("arrow", "freehand", "polygon"):
+                        err_msg = share_shared._validate_non_rect_bounds(
+                            orig_type, norm_g, slide_w, slide_h,
+                            require_bounds=req_bounds)
+                        if err_msg:
+                            raise ValueError(err_msg)
+
+                geom_validator = _validate_in_lock_idx
         try:
             # by-id 行锁写入（绑定已解析行），绝不按 index 二次定位
             updated = share_store.update_roi_by_annotation_id(
                 aid, geom=geom, note=note,
-                expected_revision=chained_expected)
+                expected_revision=chained_expected,
+                geom_validator=geom_validator)
         except share_store.AnnotationLocked as e:
             return _annotation_locked_response(e)
         except share_store.RevisionConflict as e:

@@ -806,13 +806,16 @@ def test_share_anisotropic_mpp_preset_validation(monkeypatch):
     tok = share_store.create_share(["narrow.svs"], 1, roi_sizes=[6.5])["token"]
     sc = _share_client()
 
-    # 6.5mm @ (10.0, 8.333333) = (650, 780) px → 200（即使上下超框）
+    # 6.5mm @ (10.0, 8.333333) = (650, 780) px → 200（即使上下超框），保留正有限 size_mm 不伪造 side_px
     r_ok = sc.post("/s/%s/api/roi" % tok, json={
         "slide": "narrow.svs", "type": "rect", "label": "Aniso",
         "x": 225, "y": -97, "w": 650, "h": 780, "size_mm": 6.5,
     })
     assert r_ok.status_code == 200, r_ok.get_data(as_text=True)
-    aid = share_store.list_rois(tok)[0]["annotation_id"]
+    saved0 = share_store.list_rois(tok)[0]
+    aid = saved0["annotation_id"]
+    assert saved0["size_mm"] == 6.5
+    assert "side_px" not in saved0
 
     # 失真正方形 650×650（实际 6.50×5.42 mm）→ 403
     r_distorted = sc.post("/s/%s/api/roi" % tok, json={
@@ -821,11 +824,12 @@ def test_share_anisotropic_mpp_preset_validation(monkeypatch):
     })
     assert r_distorted.status_code == 403
 
-    # PATCH 保持 650×780 移位 → 200；改为 650×650 → 403
+    # PATCH 保持 650×780 移位 → 200 且保留 size_mm=6.5；改为 650×650 → 403
     r_p_ok = sc.patch("/s/%s/api/roi/id/%s" % (tok, aid), json={
         "geom": {"x": 100, "y": -97, "w": 650, "h": 780},
     })
     assert r_p_ok.status_code == 200, r_p_ok.get_data(as_text=True)
+    assert share_store.get_roi_by_annotation_id(aid)["size_mm"] == 6.5
     r_p_bad = sc.patch("/s/%s/api/roi/id/%s" % (tok, aid), json={
         "geom": {"x": 100, "y": -32, "w": 650, "h": 650},
     })
@@ -866,3 +870,308 @@ def test_non_rect_human_annotations_enforce_upper_bounds():
         "geom": {"x1": 0, "y1": 0, "x2": NARROW_W + 1, "y2": 100},
     })
     assert r_patch_bad.status_code == 400
+
+
+# =========================================================================== #
+# 6. 收口回归：分享端多 id-only 切片缓存零串用 / 并行局部编辑 TOCTOU / 显式 null 400
+# =========================================================================== #
+def _make_solid_tiff_bytes(w, h, rgb, mpp_x=10.0, mpp_y=10.0):
+    """生成纯色单层 TIFF（用于验证多张无旧别名 id-only 切片像素归属零串用）。"""
+    import numpy as np
+    import tifffile
+
+    arr = np.zeros((h, w, 3), dtype=np.uint8)
+    arr[:, :] = rgb
+    buf = io.BytesIO()
+    tifffile.imwrite(
+        buf, arr, photometric="rgb",
+        resolution=(10000.0 / float(mpp_x), 10000.0 / float(mpp_y)),
+        resolutionunit="CENTIMETER",
+    )
+    return buf.getvalue()
+
+
+def test_share_multi_id_only_slides_no_cache_collision(monkeypatch, tmp_path):
+    """Blocker 1 回归：同进程多张无旧别名（id-only）切片交替请求 DZI/info/裁图/瓦片/缩略图，
+    彼此尺寸与像素完全隔离、零串用；slide_cache 对 None/空键按规范化路径兜底。"""
+    from _pt_helpers import publish_test_slide
+
+    owner = _setup_owner()
+    sid_big = publish_test_slide(
+        "idonly-big-red.tif",
+        _make_solid_tiff_bytes(1100, 585, (220, 30, 40)),
+        owner_user_id=owner["user_id"], upload_dir=app_mod.UPLOAD_DIR,
+    )
+    sid_small = publish_test_slide(
+        "idonly-small-blue.tif",
+        _make_solid_tiff_bytes(128, 96, (30, 60, 220)),
+        owner_user_id=owner["user_id"], upload_dir=app_mod.UPLOAD_DIR,
+    )
+    monkeypatch.setattr(share_srv, "_slide_dims_and_mpp",
+                        _ORIG_SHARE_SLIDE_DIMS_AND_MPP)
+    with share_srv.slide_cache._cache_lock:
+        share_srv.slide_cache._slide_cache.clear()
+    with share_srv.slide_cache._info_cache_lock:
+        share_srv.slide_cache._info_cache.clear()
+
+    c = _client()
+    r_sh = c.post("/api/share/create", json={
+        "slide_ids": [sid_big, sid_small], "expires_hours": 24, "roi_sizes": [6.5],
+    })
+    assert r_sh.status_code == 200, r_sh.get_data(as_text=True)
+    tok = r_sh.get_json()["token"]
+    sc = _share_client()
+
+    # 1) 先访问小切片（128×96 蓝），再交替访问大切片（1100×585 红）——此前因键均为 None，
+    #    大切片会命中 128×96 缓存槽导致合法裁图返回 400 或读到蓝色像素。
+    r_info_s = sc.get("/s/%s/api/slides/%s/info" % (tok, sid_small))
+    assert r_info_s.status_code == 200
+    assert (r_info_s.get_json()["width"], r_info_s.get_json()["height"]) == (128, 96)
+
+    r_info_b = sc.get("/s/%s/api/slides/%s/info" % (tok, sid_big))
+    assert r_info_b.status_code == 200
+    assert (r_info_b.get_json()["width"], r_info_b.get_json()["height"]) == (1100, 585)
+
+    # DZI 各自独立尺寸
+    r_dzi_s = sc.get("/s/%s/api/slides/%s/dzi" % (tok, sid_small))
+    r_dzi_b = sc.get("/s/%s/api/slides/%s/dzi" % (tok, sid_big))
+    assert 'Width="128" Height="96"' in r_dzi_s.get_data(as_text=True)
+    assert 'Width="1100" Height="585"' in r_dzi_b.get_data(as_text=True)
+
+    # 裁图：先蓝后红再蓝，像素归属严格一致
+    r_crop_s = sc.get("/s/%s/api/slides/%s/crop?x=0&y=0&w=64&h=64" % (tok, sid_small))
+    assert r_crop_s.status_code == 200, r_crop_s.get_data(as_text=True)
+    im_s = Image.open(io.BytesIO(r_crop_s.data))
+    assert im_s.size == (64, 64)
+    assert im_s.getpixel((32, 32)) == (30, 60, 220)
+
+    r_crop_b = sc.get("/s/%s/api/slides/%s/crop?x=225&y=-32&w=650&h=650" % (tok, sid_big))
+    assert r_crop_b.status_code == 200, r_crop_b.get_data(as_text=True)
+    im_b = Image.open(io.BytesIO(r_crop_b.data))
+    assert im_b.size == (650, 650)
+    assert im_b.getpixel((325, 0)) == (255, 255, 255)   # 上超框纯白底
+    assert im_b.getpixel((325, 325)) == (220, 30, 40)   # 图内红像素
+
+    r_crop_s2 = sc.get("/s/%s/api/slides/%s/crop?x=10&y=10&w=40&h=40" % (tok, sid_small))
+    assert r_crop_s2.status_code == 200
+    assert Image.open(io.BytesIO(r_crop_s2.data)).getpixel((20, 20)) == (30, 60, 220)
+
+    # 瓦片：同进程交替拉取，RGB 主色通道各自归属
+    r_tile_s = sc.get("/s/%s/api/slides/%s/tiles/7/0_0.jpeg" % (tok, sid_small))
+    r_tile_b = sc.get("/s/%s/api/slides/%s/tiles/11/0_0.jpeg" % (tok, sid_big))
+    assert r_tile_s.status_code == 200 and r_tile_b.status_code == 200
+    ts_px = Image.open(io.BytesIO(r_tile_s.data)).getpixel((10, 10))
+    tb_px = Image.open(io.BytesIO(r_tile_b.data)).getpixel((10, 10))
+    assert ts_px[2] > 180 and ts_px[0] < 80, ts_px   # 蓝
+    assert tb_px[0] > 180 and tb_px[2] < 80, tb_px   # 红
+
+    # 缩略图：各自归属
+    r_th_s = sc.get("/s/%s/api/slides/%s/thumbnail" % (tok, sid_small))
+    r_th_b = sc.get("/s/%s/api/slides/%s/thumbnail" % (tok, sid_big))
+    assert r_th_s.status_code == 200 and r_th_b.status_code == 200
+    ths_px = Image.open(io.BytesIO(r_th_s.data)).getpixel((10, 10))
+    thb_px = Image.open(io.BytesIO(r_th_b.data)).getpixel((10, 10))
+    assert ths_px[2] > 180 and ths_px[0] < 80, ths_px
+    assert thb_px[0] > 180 and thb_px[2] < 80, thb_px
+
+    # slide_cache 自身兜底：传 None / 空串不得撞槽
+    p1 = tmp_path / "a.tif"
+    p2 = tmp_path / "b.tif"
+    p1.write_bytes(_make_solid_tiff_bytes(32, 32, (200, 10, 10)))
+    p2.write_bytes(_make_solid_tiff_bytes(48, 48, (10, 10, 200)))
+    e1 = share_srv.slide_cache.get_slide(None, p1)
+    e2 = share_srv.slide_cache.get_slide("", p2)
+    assert e1 is not e2
+    assert e1["name"] != e2["name"]
+    assert None not in share_srv.slide_cache._slide_cache
+    assert "" not in share_srv.slide_cache._slide_cache
+
+
+def test_explicit_null_rect_fields_rejected_400():
+    """Blocker 2 回归：显式传 x/y/w/h/side_px 为 null 一律抛 ValueError 返回 400 且不推进 revision。"""
+    # 1) 纯函数：_effective_rect_geometry 与 _validate_rect_geometry 严格区分省略与显式 None
+    base = {"type": "rect", "x": 10, "y": 20, "w": 100, "h": 100, "side_px": 100, "geometry_version": 2}
+    for bad_patch in (
+        {"w": None},
+        {"h": None},
+        {"side_px": None},
+        {"x": None},
+        {"y": None},
+        {"x": 15, "w": None},
+        {"w": 100, "h": 100, "side_px": None},
+    ):
+        with pytest.raises(ValueError):
+            share_shared._effective_rect_geometry(base, bad_patch)
+
+    for bad_full in (
+        {"x": 0, "y": 0, "w": 100, "h": 100, "side_px": None},
+        {"x": 0, "y": 0, "side_px": 100, "w": None},
+        {"x": 0, "y": 0, "side_px": 100, "h": None},
+        {"x": None, "y": 0, "side_px": 100},
+        {"x": 0, "y": None, "side_px": 100},
+    ):
+        with pytest.raises(ValueError):
+            share_shared._validate_rect_geometry(bad_full)
+
+    # 2) HTTP 路由：主站 by-id、主站 by-index、分享页 PATCH 及 POST 均返回 400 且不推进 revision
+    _touch()
+    _setup_owner()
+    tok = share_store.create_share(["narrow.svs"], 1, rect_policy="custom")["token"]
+    c = _client()
+    sc = _share_client()
+
+    r_post_null = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "type": "rect", "label": "N",
+        "x": 0, "y": 0, "side_px": 100, "w": None,
+    })
+    assert r_post_null.status_code == 400
+
+    r_add = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "type": "rect", "label": "N",
+        "x": 10, "y": 20, "side_px": 100,
+    })
+    assert r_add.status_code == 200
+    aid = r_add.get_json()["annotation_id"]
+    rev0 = r_add.get_json()["revision"]
+
+    for bad_geom in ({"w": None}, {"h": None}, {"side_px": None}, {"x": None}, {"y": None}):
+        r1 = c.patch("/api/annotation/id/%s" % aid, json={"geom": bad_geom})
+        assert r1.status_code == 400, (bad_geom, r1.get_data(as_text=True))
+        r2 = c.patch("/api/annotation/admin/0", json={"geom": bad_geom})
+        assert r2.status_code == 400, (bad_geom, r2.get_data(as_text=True))
+    assert share_store.get_roi_by_annotation_id(aid)["revision"] == rev0
+
+    r_sadd = sc.post("/s/%s/api/roi" % tok, json={
+        "slide": "narrow.svs", "type": "rect", "label": "G",
+        "x": 10, "y": 20, "side_px": 100,
+    })
+    assert r_sadd.status_code == 200
+    s_aid = share_store.list_rois(tok)[0]["annotation_id"]
+    s_rev0 = share_store.get_roi_by_annotation_id(s_aid)["revision"]
+    for bad_geom in ({"w": None}, {"side_px": None}, {"x": None}):
+        rs = sc.patch("/s/%s/api/roi/id/%s" % (tok, s_aid), json={"geom": bad_geom})
+        assert rs.status_code == 400, (bad_geom, rs.get_data(as_text=True))
+    assert share_store.get_roi_by_annotation_id(s_aid)["revision"] == s_rev0
+
+
+def test_concurrent_partial_patch_cannot_synthesize_zero_intersection():
+    """Blocker 2 回归：并行局部 PATCH（一个改 x=-100、一个改 side_px=100）在行锁内按最终合并几何校验，
+    绝不能双双返回 200 合成零交集落库；至少后者被 400 拒绝，且最终库内记录仍与切片存在有效交集。"""
+    import threading
+
+    _touch()
+    _setup_owner()
+    c = _client()
+    r_add = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "type": "rect", "label": "Race",
+        "x": 0, "y": 0, "side_px": 200,
+    })
+    assert r_add.status_code == 200
+    aid = r_add.get_json()["annotation_id"]
+
+    # 用 Barrier 强制两并发请求均在路由加锁前读到同一旧行 (x=0, side_px=200) 并通过预检，
+    # 再同时进入 share_store.update_roi_by_annotation_id 争夺 PostgreSQL FOR UPDATE 行锁。
+    orig_update = share_store.update_roi_by_annotation_id
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _synced_update(*args, **kwargs):
+        barrier.wait()
+        return orig_update(*args, **kwargs)
+
+    results = []
+
+    def _worker(payload, url):
+        cli = _client()
+        resp = cli.patch(url, json=payload)
+        results.append((payload, resp.status_code, resp.get_data(as_text=True)))
+
+    # 1) 主站按 ID PATCH 并发竞态
+    with mock.patch.object(share_store, "update_roi_by_annotation_id", side_effect=_synced_update):
+        t1 = threading.Thread(target=_worker, args=({"geom": {"x": -100}}, "/api/annotation/id/%s" % aid))
+        t2 = threading.Thread(target=_worker, args=({"geom": {"side_px": 100}}, "/api/annotation/id/%s" % aid))
+        t1.start()
+        t2.start()
+        t1.join(timeout=8.0)
+        t2.join(timeout=8.0)
+
+    statuses = sorted(s for _, s, _ in results)
+    assert statuses == [200, 400], results
+    final_roi = share_store.get_roi_by_annotation_id(aid)
+    fw = final_roi.get("w") or final_roi.get("side_px")
+    fh = final_roi.get("h") or final_roi.get("side_px")
+    assert max(0, final_roi["x"]) < min(NARROW_W, final_roi["x"] + fw), final_roi
+    assert max(0, final_roi["y"]) < min(NARROW_H, final_roi["y"] + fh), final_roi
+
+    # 2) 主站按 index PATCH 并发竞态
+    r_add2 = c.post("/api/annotation", json={
+        "slide": "narrow.svs", "type": "rect", "label": "RaceIdx",
+        "x": 0, "y": 0, "side_px": 200,
+    })
+    assert r_add2.status_code == 200
+    aid2 = r_add2.get_json()["annotation_id"]
+    results2 = []
+    barrier2 = threading.Barrier(2, timeout=5.0)
+
+    def _synced_update2(*args, **kwargs):
+        barrier2.wait()
+        return orig_update(*args, **kwargs)
+
+    def _worker2(payload):
+        cli = _client()
+        resp = cli.patch("/api/annotation/admin/1", json=payload)
+        results2.append((payload, resp.status_code, resp.get_data(as_text=True)))
+
+    with mock.patch.object(share_store, "update_roi_by_annotation_id", side_effect=_synced_update2):
+        t1 = threading.Thread(target=_worker2, args=({"geom": {"x": -100}},))
+        t2 = threading.Thread(target=_worker2, args=({"geom": {"side_px": 100}},))
+        t1.start()
+        t2.start()
+        t1.join(timeout=8.0)
+        t2.join(timeout=8.0)
+
+    assert sorted(s for _, s, _ in results2) == [200, 400], results2
+    final_roi2 = share_store.get_roi_by_annotation_id(aid2)
+    fw2 = final_roi2.get("w") or final_roi2.get("side_px")
+    assert max(0, final_roi2["x"]) < min(NARROW_W, final_roi2["x"] + fw2), final_roi2
+
+    # 3) 分享页 PATCH 并发竞态（同访客 cookie，custom 策略放行 side_px=100 仅边界交集拦截）
+    tok = share_store.create_share(["narrow.svs"], 1, rect_policy="custom")["token"]
+    sc0 = _share_client()
+    r_sa = sc0.post("/s/%s/api/roi" % tok, json={
+        "slide": "narrow.svs", "type": "rect", "label": "SRace",
+        "x": 0, "y": 0, "side_px": 200,
+    })
+    assert r_sa.status_code == 200
+    s_aid = share_store.list_rois(tok)[0]["annotation_id"]
+    visitor_cookie = ""
+    for hdr in r_sa.headers.getlist("Set-Cookie"):
+        if hdr.startswith(share_srv.VISITOR_COOKIE + "="):
+            visitor_cookie = hdr.split("=", 1)[1].split(";", 1)[0]
+            break
+    assert visitor_cookie, r_sa.headers.getlist("Set-Cookie")
+
+    results3 = []
+    barrier3 = threading.Barrier(2, timeout=5.0)
+
+    def _synced_update3(*args, **kwargs):
+        barrier3.wait()
+        return orig_update(*args, **kwargs)
+
+    def _sworker(payload):
+        cli = _share_client()
+        cli.set_cookie(share_srv.VISITOR_COOKIE, visitor_cookie)
+        resp = cli.patch("/s/%s/api/roi/id/%s" % (tok, s_aid), json=payload)
+        results3.append((payload, resp.status_code, resp.get_data(as_text=True)))
+
+    with mock.patch.object(share_store, "update_roi_by_annotation_id", side_effect=_synced_update3):
+        t1 = threading.Thread(target=_sworker, args=({"geom": {"x": -100}},))
+        t2 = threading.Thread(target=_sworker, args=({"geom": {"side_px": 100}},))
+        t1.start()
+        t2.start()
+        t1.join(timeout=8.0)
+        t2.join(timeout=8.0)
+
+    assert sorted(s for _, s, _ in results3) == [200, 400], results3
+    final_s = share_store.get_roi_by_annotation_id(s_aid)
+    fws = final_s.get("w") or final_s.get("side_px")
+    assert max(0, final_s["x"]) < min(NARROW_W, final_s["x"] + fws), final_s

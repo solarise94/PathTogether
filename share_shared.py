@@ -225,20 +225,22 @@ def _validate_rect_geometry(geom):
       - size_mm：展示值，非权威；非正方形 v2 一律 0.0（不得用单值冒充宽高）。
     返回归一化 dict；校验失败抛 ValueError。
     """
+    for _k in ("x", "y", "w", "h", "side_px"):
+        if _k in geom and geom[_k] is None:
+            raise ValueError("几何参数需为数值（%s=%r 非法）" % (_k, geom[_k]))
     x = _int_px(geom.get("x"), "x")
     y = _int_px(geom.get("y"), "y")
 
-    w_raw = geom.get("w")
-    h_raw = geom.get("h")
-    side_raw = geom.get("side_px")
-    has_pair = w_raw is not None or h_raw is not None
-    has_side = side_raw is not None
+    has_w = "w" in geom
+    has_h = "h" in geom
+    has_pair = has_w or has_h
+    has_side = "side_px" in geom
 
     if has_pair:
-        if w_raw is None or h_raw is None:
+        if not (has_w and has_h):
             raise ValueError("w/h 需成对提供（升级 C 矩形契约）")
-        w = _int_px(w_raw, "w")
-        h = _int_px(h_raw, "h")
+        w = _int_px(geom["w"], "w")
+        h = _int_px(geom["h"], "h")
         if w < 1 or h < 1 or w > RECT_MAX_SIDE_PX or h > RECT_MAX_SIDE_PX:
             raise ValueError(
                 "w/h 需在 1~%d 之间" % RECT_MAX_SIDE_PX)
@@ -248,13 +250,15 @@ def _validate_rect_geometry(geom):
             "geometry_version": GEOMETRY_VERSION,
         }
         if has_side:
-            side_check = _int_px(side_raw, "side_px")
+            side_check = _int_px(geom["side_px"], "side_px")
             # v2 与 side_px 同给：仅接受一致正方形的冗余兼容字段
             if not (side_check == w and side_check == h):
                 raise ValueError("side_px 与 w/h 冲突（矛盾几何）")
             out["side_px"] = side_check  # 正方形保留一致 side_px 兼容字段
         size_mm = geom.get("size_mm")
-        if w == h and _is_finite_num(size_mm):
+        # 各向异性 MPP（mpp_x != mpp_y）下物理正方形预设像素 w != h，允许保留正有限 size_mm，
+        # 绝不伪造 side_px；未提供或非正值则归一化为 0.0。
+        if _is_finite_num(size_mm) and float(size_mm) > 0:
             out["size_mm"] = float(size_mm)
         else:
             out["size_mm"] = 0.0
@@ -263,7 +267,7 @@ def _validate_rect_geometry(geom):
     # v1 兼容：只有 side_px（旧请求）→ 旧正方形转换
     if not has_side:
         raise ValueError("rect 需成对 w/h（新接口）或 side_px（旧正方形兼容）")
-    side_px = _int_px(side_raw, "side_px")
+    side_px = _int_px(geom["side_px"], "side_px")
     if side_px < 1 or side_px > RECT_MAX_SIDE_PX:
         raise ValueError("side_px 需在 1~%d 之间" % RECT_MAX_SIDE_PX)
     size_mm = geom.get("size_mm")
@@ -333,33 +337,39 @@ def _share_rect_policy(share):
 def _effective_rect_geometry(existing, patch=None):
     """合并既有 rect 与 PATCH geom，返回供策略/边界校验的生效几何 dict。
 
-    - patch 缺省键回落 existing；w/h 按成对校验（只给其一个抛 ValueError）；
+    - patch 缺省键（key not in patch）回落 existing；显式传 None/非法类型一律抛 ValueError；
+    - w/h 按成对校验（只给其一个抛 ValueError）；
     - 旧客户端只给 side_px 编辑 v2 非正方形 → 抛 ValueError（不兼容写）；
     - v1 正方形记录可只给 side_px（旧编辑路径语义保留）。
     返回 {x,y,w,h,geometry_version}（w/h 恒有值；v1 side_px 正方形归一）。
     """
+    if patch is not None and not isinstance(patch, dict):
+        raise ValueError("geom 需为对象")
     ex = existing if isinstance(existing, dict) else {}
     pa = patch if isinstance(patch, dict) else {}
+    for _k in ("x", "y", "w", "h", "side_px"):
+        if _k in pa and pa[_k] is None:
+            raise ValueError("几何参数需为数值（%s=%r 非法）" % (_k, pa[_k]))
     ex_w = ex.get("w")
     ex_h = ex.get("h")
     if ex_w is None and _is_finite_num(ex.get("side_px")):
         ex_w = int(ex["side_px"])
         ex_h = int(ex["side_px"])
-    p_w = pa.get("w")
-    p_h = pa.get("h")
-    p_side = pa.get("side_px")
-    has_pair_patch = p_w is not None or p_h is not None
-    if has_pair_patch and (p_w is None or p_h is None):
+    has_w = "w" in pa
+    has_h = "h" in pa
+    has_side = "side_px" in pa
+    has_pair_patch = has_w or has_h
+    if has_pair_patch and not (has_w and has_h):
         raise ValueError("w/h 需成对提供")
     if has_pair_patch:
-        w = _int_px(p_w, "w")
-        h = _int_px(p_h, "h")
-        if p_side is not None:
-            side_check = _int_px(p_side, "side_px")
+        w = _int_px(pa["w"], "w")
+        h = _int_px(pa["h"], "h")
+        if has_side:
+            side_check = _int_px(pa["side_px"], "side_px")
             if not (side_check == w and side_check == h):
                 raise ValueError("side_px 与 w/h 冲突（矛盾几何）")
-    elif p_side is not None:
-        side = _int_px(p_side, "side_px")
+    elif has_side:
+        side = _int_px(pa["side_px"], "side_px")
         # 旧 side_px 编辑：仅对（归一后）正方形记录兼容
         if not (ex_w is not None and ex_h is not None and ex_w == ex_h):
             raise ValueError(
@@ -372,15 +382,11 @@ def _effective_rect_geometry(existing, patch=None):
     if not (_is_finite_num(w) and _is_finite_num(h)):
         raise ValueError("缺少可用的矩形几何")
     if "x" in pa:
-        if not _is_finite_num(pa["x"]):
-            raise ValueError("几何参数需为数值")
-        x = pa["x"]
+        x = _int_px(pa["x"], "x")
     else:
         x = ex.get("x")
     if "y" in pa:
-        if not _is_finite_num(pa["y"]):
-            raise ValueError("几何参数需为数值")
-        y = pa["y"]
+        y = _int_px(pa["y"], "y")
     else:
         y = ex.get("y")
     if not (_is_finite_num(x) and _is_finite_num(y)):

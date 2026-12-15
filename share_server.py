@@ -170,18 +170,43 @@ def _sanitize_name(name: str) -> str:
     return cleaned
 
 
+def _slide_cache_key(desc=None, path=None) -> str:
+    """分享端 slide_cache 稳定非空缓存键（防无旧别名 id-only 切片键为 None 串用）：
+    优先 legacy_filename（保持既有按名缓存契约与 raster 识别），无旧别名时使用
+    slide_id（全局唯一，附扩展名提示），最终兜底规范化绝对路径。
+    """
+    if desc is not None:
+        legacy = getattr(desc, "legacy_filename", None)
+        if isinstance(legacy, str) and legacy.strip():
+            return legacy
+        sid = getattr(desc, "slide_id", None)
+        if isinstance(sid, str) and sid.strip():
+            hint = (getattr(desc, "original_filename", None)
+                    or getattr(desc, "format_ext", None)
+                    or "")
+            return "%s::%s" % (sid, hint) if hint else sid
+    if path is not None:
+        return os.path.abspath(os.fspath(path))
+    return ""
+
+
 def _get_slide(name: str, path=None):
     """从缓存获取（或创建）切片的句柄池 entry（惰性打开，见 slide_cache）。
 
     P1-B2：path 为 resolver 解析后的绝对路径（读通道主路径——
     slide_storage.resolve_descriptor_path 产物）；缺省按旧口径
     ``UPLOAD_DIR / name``（无 descriptor 的调用方）。文件缺失 → 404（不变）。
+    name 为 None/空串时按规范化绝对路径兜底，绝不传 None 给 slide_cache。
     """
     if path is None:
+        if not name:
+            abort(404, "切片不存在")
         path = UPLOAD_DIR / name
     if not Path(path).is_file():
         abort(404, "切片不存在")
-    return slide_cache.get_slide(name, path)
+    key = (name if (isinstance(name, str) and name.strip())
+           else os.path.abspath(os.fspath(path)))
+    return slide_cache.get_slide(key, path)
 
 
 def _to_float(v):
@@ -522,7 +547,10 @@ def _render_info_fields(safe: str, desc=None, *, path=None) -> dict:
     if path is None and desc is not None:
         path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
     skey = _slide_scope_key(desc) if desc is not None else safe
-    entry = _get_slide(skey, path)
+    cache_key = (_slide_cache_key(desc, path) if desc is not None
+                 else (safe if (isinstance(safe, str) and safe.strip())
+                       else os.path.abspath(os.fspath(path))))
+    entry = _get_slide(cache_key, path)
 
     def _read(pair):
         fields = slide_render.build_render_info(
@@ -980,7 +1008,7 @@ def _slide_dims_and_mpp(safe, path=None):
         path = UPLOAD_DIR / safe
         key = safe
     else:
-        key = str(path)
+        key = os.path.abspath(os.fspath(path))
     entry = _get_slide(key, path)
     try:
         def _read(pair):
@@ -1036,16 +1064,17 @@ def _reject_preset_rect(share, safe, geom, path=None):
                                   path=path)
 
 
-def _reject_preset_rect_mm(share, safe, w, h, declared_mm=None, path=None):
-    """preset_only 的真实几何校验：按双轴可信 MPP 反算物理宽/高 ∈ roi_sizes。
+class _ShareGeomReject(Exception):
+    """行锁内几何/预设校验失败异常，携带 HTTP 状态码（400/403）以便回滚事务后精确响应。"""
 
-    各向异性 MPP（mpp_x != mpp_y）时，6/6.5mm 物理正方形对应的像素宽高不相等，
-    因此按 X/Y 双轴分别换算物理宽/高并核验两者同时落在同一预设值 ±2% 容差内；
-    各向同性 MPP（mpp_x == mpp_y）下与原正方形校验严格等价。
-    编辑路径用本函数（无需客户端 size_mm；按真实几何反算）。declared_mm
-    提供时（新增路径）还要求双轴反算值均与自报值一致。
-    返回 None（通过）或 (message, http_status)。
-    """
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _validate_preset_rect_mm_values(share, w, h, mpp_x, mpp_y, declared_mm=None):
+    """基于已读取的双轴 MPP 核验矩形宽高是否落在分享允许的预设 ±2% 容差内。"""
     try:
         w_i, h_i = int(w), int(h)
     except (TypeError, ValueError):
@@ -1055,7 +1084,6 @@ def _reject_preset_rect_mm(share, safe, w, h, declared_mm=None, path=None):
     allowed = [float(v) for v in
                (share.get("roi_sizes") or list(share_store.DEFAULT_ROI_SIZES))]
     label_str = " / ".join(_fmt_mm(v) for v in allowed)
-    _w, _h, mpp_x, mpp_y = _slide_dims_and_mpp(safe, path=path)
     eff_mpp_y = mpp_y or mpp_x
     if not mpp_x or not eff_mpp_y:
         return ("该切片缺少可信 MPP，无法核验预设尺寸；请在主站校准后重试", 403)
@@ -1074,6 +1102,21 @@ def _reject_preset_rect_mm(share, safe, w, h, declared_mm=None, path=None):
             return None
     return ("标记实际尺寸（%.2f×%.2fmm）不在本次分享允许的预设（%s mm）内"
             % (real_w_mm, real_h_mm, label_str), 403)
+
+
+def _reject_preset_rect_mm(share, safe, w, h, declared_mm=None, path=None):
+    """preset_only 的真实几何校验：按双轴可信 MPP 反算物理宽/高 ∈ roi_sizes。
+
+    各向异性 MPP（mpp_x != mpp_y）时，6/6.5mm 物理正方形对应的像素宽高不相等，
+    因此按 X/Y 双轴分别换算物理宽/高并核验两者同时落在同一预设值 ±2% 容差内；
+    各向同性 MPP（mpp_x == mpp_y）下与原正方形校验严格等价。
+    编辑路径用本函数（无需客户端 size_mm；按真实几何反算）。declared_mm
+    提供时（新增路径）还要求双轴反算值均与自报值一致。
+    返回 None（通过）或 (message, http_status)。
+    """
+    _w, _h, mpp_x, mpp_y = _slide_dims_and_mpp(safe, path=path)
+    return _validate_preset_rect_mm_values(
+        share, w, h, mpp_x, mpp_y, declared_mm=declared_mm)
 
 
 def _should_require_slide_bounds(path=None):
@@ -1289,7 +1332,9 @@ def share_slides(token):
         except Exception:
             path = None
             desc0 = None
-        cache_key = slide_id
+        cache_key = (_slide_cache_key(desc0, path) if desc0 is not None
+                     else (slide_id or (os.path.abspath(os.fspath(path))
+                                        if path is not None else safe)))
         info = {"name": safe,
                 "slide_id": slide_id,
                 "display_name": display_name or "",
@@ -1363,9 +1408,8 @@ def _handle_slide_file_changed(e):
 
 def _share_dzi_impl(token, desc, files_url):
     """DZI XML 共用实现（P2，合同 §4）：Url 指向调用方通道的 tiles 前缀。"""
-    safe = desc.legacy_filename
-    entry = _get_slide(safe, slide_storage.resolve_descriptor_path(
-        desc, root=UPLOAD_DIR))
+    path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
+    entry = _get_slide(_slide_cache_key(desc, path), path)
     # 尺寸按代读取（review G3）：文件换名重传后 dims 必须来自新代句柄
     (width, height), _gen = slide_cache.read_stable(
         entry, lambda pair: pair["dz"].level_dimensions[-1])
@@ -1436,14 +1480,14 @@ def _share_info_impl(desc):
             "original_filename": desc.original_filename,
             "display_name": desc.display_name or safe,
             "format_ext": desc.format_ext}
-    sm = share_store.get_slide_meta_full(safe)
+    sm = share_store.get_slide_meta_full(safe) if safe else {}
     info["alias"] = sm.get("alias", "")
     info["note"] = sm.get("note", "")
     if not path.is_file():
         info["error"] = "文件不存在"
         return jsonify(info)
     try:
-        entry = _get_slide(safe, path)
+        entry = _get_slide(_slide_cache_key(desc, path), path)
         with slide_cache.borrow_pair(entry) as pair:
             info.update(_read_metadata(pair["osr"], path))
     except Exception as e:  # noqa: BLE001  与列表端点同形
@@ -1477,7 +1521,7 @@ def share_slide_render_context(token, name):
                        code="multichannel_disabled"), 403
     body = request.get_json(silent=True)
     path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
-    entry = _get_slide(safe, path)
+    entry = _get_slide(_slide_cache_key(desc, path), path)
 
     revision = _share_revision(desc)
 
@@ -1540,7 +1584,7 @@ def share_slide_render_context_by_id(token, slide_id):
                        code="multichannel_disabled"), 403
     body = request.get_json(silent=True)
     path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
-    entry = _get_slide(safe, path)
+    entry = _get_slide(_slide_cache_key(desc, path), path)
     revision = _share_revision(desc)
 
     def _build(pair):
@@ -1609,10 +1653,9 @@ def share_slide_tile_by_id(token, slide_id, level, x, y):
 
 def _share_tile_impl(desc, level, x, y):
     """瓦片 JPEG 共用实现（P2，合同 §4/R-15：键/token 绑定按 slide_id）。"""
-    safe = desc.legacy_filename
     skey = _slide_scope_key(desc)
     path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
-    entry = _get_slide(safe, path)
+    entry = _get_slide(_slide_cache_key(desc, path), path)
     render_tok = request.args.get("render") or ""
     flag = _multichannel_enabled()
 
@@ -1781,7 +1824,7 @@ def _share_crop_impl(desc, token):
     safe = desc.legacy_filename
     skey = _slide_scope_key(desc)
     path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
-    entry = _get_slide(safe, path)
+    entry = _get_slide(_slide_cache_key(desc, path), path)
     render_tok = request.args.get("render") or ""
 
     def _parse_int(key):
@@ -1910,10 +1953,9 @@ def share_slide_thumbnail_by_id(token, slide_id):
 
 def _share_thumbnail_impl(desc):
     """分享端缩略图共用实现（P2，合同 §4；P6 收口：revision 按解析后路径）。"""
-    safe = desc.legacy_filename
     skey = _slide_scope_key(desc)
     path = slide_storage.resolve_descriptor_path(desc, root=UPLOAD_DIR)
-    entry = _get_slide(safe, path)
+    entry = _get_slide(_slide_cache_key(desc, path), path)
     render_tok = request.args.get("render") or ""
     try:
         req_profile, req_dv = viewer_display.parse_display_params(
@@ -2263,25 +2305,31 @@ def _share_roi_patch(share, token, r, body):
     # 升级 C（§6.4）：几何编辑按分享成员描述符解析同一资产路径并在服务端复核——
     #   - preset_only 分享：编辑后仍须满足 roi_sizes 预设物理尺寸（双轴可信 MPP）；
     #   - 真实切片边界校验（人工 rect 保交集、非矩形严格图内，不静默裁剪）；
-    #   - 旧客户端只给 side_px 编辑 v2 非正方形 → 400（需升级后以 w/h 编辑）。
+    #   - 旧客户端只给 side_px 编辑 v2 非正方形 → 400（需升级后以 w/h 编辑）；
+    #   - 在 FOR UPDATE 行锁内对实际合并后的最终几何再次执行完整校验，消除并发 TOCTOU。
+    geom_validator = None
     if geom is not None:
         if roi_desc is None or desc_path is None:
             return jsonify(error="slide 不属于该分享"), 403
         safe_name = roi_desc.legacy_filename or roi_desc.original_filename or r.get("slide") or ""
+        slide_w, slide_h, mpp_x, mpp_y = _slide_dims_and_mpp(
+            safe_name, path=desc_path)
+        req_bounds = _should_require_slide_bounds(path=desc_path)
+        is_preset_only = (_rect_policy_of(share) != "custom")
         roi_type = r.get("type") or "rect"
         if roi_type == "rect":
             try:
                 eff = share_shared._effective_rect_geometry(r, geom)
             except ValueError as e:
                 return jsonify(error=str(e)), 400
-            if _rect_policy_of(share) != "custom":
-                reject = _reject_preset_rect_mm(
-                    share, safe_name, eff["w"], eff["h"], path=desc_path)
+            if is_preset_only:
+                reject = _validate_preset_rect_mm_values(
+                    share, eff["w"], eff["h"], mpp_x, mpp_y)
                 if reject is not None:
                     return jsonify(error=reject[0]), reject[1]
-            msg = _reject_rect_out_of_bounds(
-                safe_name, eff["x"], eff["y"], eff["w"], eff["h"],
-                path=desc_path)
+            msg = share_shared._validate_rect_bounds(
+                eff["x"], eff["y"], eff["w"], eff["h"], slide_w, slide_h,
+                allow_partial_oob=True, require_bounds=req_bounds)
             if msg:
                 return jsonify(error=msg), 400
         elif roi_type in ("arrow", "freehand", "polygon"):
@@ -2289,10 +2337,36 @@ def _share_roi_patch(share, token, r, body):
                 norm_nr = share_shared._validate_geom(roi_type, geom)
             except ValueError as e:
                 return jsonify(error=str(e)), 400
-            msg = _reject_non_rect_out_of_bounds(
-                roi_type, safe_name, norm_nr, path=desc_path)
+            msg = share_shared._validate_non_rect_bounds(
+                roi_type, norm_nr, slide_w, slide_h,
+                require_bounds=req_bounds)
             if msg:
                 return jsonify(error=msg), 400
+
+        def _validate_share_in_lock(orig_type, norm_g, _cur_roi):
+            if orig_type == "rect":
+                rw = (norm_g.get("w") if norm_g.get("w") is not None
+                      else norm_g.get("side_px"))
+                rh = (norm_g.get("h") if norm_g.get("h") is not None
+                      else norm_g.get("side_px"))
+                if is_preset_only:
+                    rej = _validate_preset_rect_mm_values(
+                        share, rw, rh, mpp_x, mpp_y)
+                    if rej is not None:
+                        raise _ShareGeomReject(rej[0], rej[1])
+                err_msg = share_shared._validate_rect_bounds(
+                    norm_g["x"], norm_g["y"], rw, rh, slide_w, slide_h,
+                    allow_partial_oob=True, require_bounds=req_bounds)
+                if err_msg:
+                    raise ValueError(err_msg)
+            elif orig_type in ("arrow", "freehand", "polygon"):
+                err_msg = share_shared._validate_non_rect_bounds(
+                    orig_type, norm_g, slide_w, slide_h,
+                    require_bounds=req_bounds)
+                if err_msg:
+                    raise ValueError(err_msg)
+
+        geom_validator = _validate_share_in_lock
     # §6.3 锁切换（行锁事务内 CAS；操作者只记主体种类，不落访客哈希）
     chained_expected = expected
     lock_result = None
@@ -2314,7 +2388,8 @@ def _share_roi_patch(share, token, r, body):
         try:
             updated = share_store.update_roi_by_annotation_id(
                 aid, geom=geom, note=note,
-                expected_revision=chained_expected)
+                expected_revision=chained_expected,
+                geom_validator=geom_validator)
         except share_store.AnnotationLocked as e:
             return jsonify(
                 error="annotation_locked",
@@ -2323,6 +2398,8 @@ def _share_roi_patch(share, token, r, body):
         except share_store.RevisionConflict as e:
             return jsonify(error="revision_conflict",
                            current_revision=e.current_revision), 409
+        except _ShareGeomReject as e:
+            return jsonify(error=e.message), e.status
         except ValueError as e:
             return jsonify(error=str(e)), 400
         if updated is False:

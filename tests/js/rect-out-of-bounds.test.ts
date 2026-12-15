@@ -210,6 +210,15 @@ function fakeEl(id = "", tag = "div", doc: FakeDoc | null = null): FakeEl {
 		},
 		hasPointerCapture: (pid) => el.capturedPointerId === pid,
 	};
+	let _innerHTML = "";
+	Object.defineProperty(el, "innerHTML", {
+		get: () => _innerHTML,
+		set: (v: string) => {
+			_innerHTML = String(v);
+			if (_innerHTML === "") children.length = 0;
+		},
+		configurable: true,
+	});
 	Object.defineProperty(el, "className", {
 		get: () => Array.from(classes).join(" "),
 		set: (v: string) => {
@@ -889,9 +898,259 @@ describe("分享页 static/share.js 超框交互、导出与 buildEditGeom", () 
 		expect(cropUrls.some((u) => u.includes("w=650&h=780"))).toBe(true);
 		expect(clickedDownload).toMatch(/^aniso-strip_6\.5mm_x-?\d+_y-?\d+\.png$/);
 	});
+
+	it("Major 3：各向异性 MPP 预设刷新后从列表点击恢复草稿（含 size_mm=0 历史记录）并启用导出且显示真实物理尺寸", async () => {
+		const i18n = loadI18nDicts();
+		const doc = fakeDoc();
+		const viewerEl = doc.getElementById("viewer");
+		const overlays = new Map<unknown, { element: unknown; location: unknown }>();
+		const viewer = {
+			container: viewerEl,
+			canvas: fakeEl("osd-canvas", "div", doc),
+			currentOverlays: [] as Array<{ element: unknown; location: unknown }>,
+			addHandler() {},
+			removeHandler() {},
+			open() {},
+			setMouseNavEnabled() {},
+			getOverlayById: (el: unknown) => overlays.get(el) || null,
+			addOverlay: (o: { element: unknown; location: unknown }) => {
+				overlays.set(o.element, o);
+				viewer.currentOverlays.push(o);
+			},
+			updateOverlay: (el: unknown, loc: unknown) => overlays.set(el, { element: el, location: loc }),
+			removeOverlay: (el: unknown) => overlays.delete(el),
+			viewport: {
+				getCenter: () => ({ x: 0.5, y: 0.5 }),
+				viewportToImageCoordinates: () => ({ x: 550, y: 292.5 }),
+				imageToViewportRectangle: (x: number, y: number, w: number, h: number) => ({ x, y, width: w, height: h }),
+				viewerElementToImageCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				imageToViewerElementCoordinates: (pt: { x: number; y: number }) => ({ x: pt.x, y: pt.y }),
+				getContainerSize: () => ({ x: 1000, y: 700 }),
+				getFlip: () => false,
+				toggleFlip() {},
+				setRotation() {},
+				fitBounds() {},
+				goHome() {},
+			},
+		};
+
+		const cropUrls: string[] = [];
+		const savedRois = [
+			{
+				index: 0,
+				annotation_id: "ann_aniso_legacy0",
+				token: "tok_aniso_reload",
+				slide: null,
+				slide_id: "sld_aniso_reload",
+				type: "rect",
+				x: 225,
+				y: -97,
+				w: 650,
+				h: 780,
+				size_mm: 0, // 模拟此前被归零的各向异性 6.5mm 预设
+				label: "各向异性旧记录",
+				source: "me",
+				ts: 1700000000,
+			},
+		];
+		const fetchImpl = vi.fn((url: string) => {
+			const u = String(url);
+			if (u.endsWith("/api/slides")) {
+				return Promise.resolve({
+					ok: true, status: 200,
+					json: () => Promise.resolve([{
+						slide_id: "sld_aniso_reload",
+						name: null,
+						display_name: "各向异性样本",
+						original_filename: "aniso-reload.tif",
+						width: 1100, height: 585,
+						mpp_x: 10, mpp_y: 8.333333,
+						mpp_source: "metadata",
+						exists: true,
+					}]),
+				});
+			}
+			if (u.endsWith("/api/config")) {
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ roi_sizes: [6.5] }) });
+			}
+			if (u.endsWith("/api/rois")) {
+				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(savedRois) });
+			}
+			if (u.includes("/crop")) {
+				cropUrls.push(u);
+				return Promise.resolve({
+					ok: true, status: 200,
+					headers: { get: () => null },
+					blob: () => Promise.resolve(new Blob(["png"])),
+				});
+			}
+			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+		}) as unknown as typeof fetch;
+
+		const osd = Object.assign(() => viewer, {
+			Point: class { constructor(public x: number, public y: number) {} },
+			Placement: { TOP_LEFT: 1 },
+			OverlayRotationMode: { BOUNDING_BOX: 2 },
+		});
+		const loc = { href: "http://local/s/tok_aniso_reload", pathname: "/s/tok_aniso_reload" };
+		const w: Record<string, unknown> = {
+			HP_I18N: i18n,
+			HP_ViewerCore: { create: () => viewer },
+			__SHARE_TOKEN__: "tok_aniso_reload",
+			OpenSeadragon: osd,
+			URL: { createObjectURL: () => "blob:aniso", revokeObjectURL() {} },
+			fetch: fetchImpl,
+			location: loc,
+			devicePixelRatio: 1,
+			innerWidth: 1280,
+			innerHeight: 900,
+			addEventListener() {},
+			removeEventListener() {},
+			requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+			setTimeout: (fn: () => void) => fn(),
+			clearTimeout() {},
+		};
+		new Function("window", geoSrc)(w);
+		(globalThis as Record<string, unknown>).OpenSeadragon = osd;
+		(globalThis as Record<string, unknown>).HP_ViewerCore = w.HP_ViewerCore;
+		(globalThis as Record<string, unknown>).document = doc;
+		(globalThis as Record<string, unknown>).window = w;
+		(globalThis as Record<string, unknown>).fetch = fetchImpl;
+		(globalThis as Record<string, unknown>).location = loc;
+		(globalThis as Record<string, unknown>).URL = w.URL;
+
+		new Function("window", "document", "fetch", "location", shareSrc)(w, doc, fetchImpl, loc);
+		(doc.docListeners["DOMContentLoaded"] || []).forEach((cb) => cb());
+		for (let i = 0; i < 16; i++) await Promise.resolve();
+
+		const exportBtn = doc.getElementById("export-btn");
+		const saveBtn = doc.getElementById("save-roi-btn");
+		expect(exportBtn.disabled).toBe(true);
+
+		// 列表文案显示真实物理尺寸 6.5mm（不是 0mm 也不是 "0 个点"）
+		const panelList = doc.getElementById("roi-panel-list");
+		const firstItem = panelList.children[0] as FakeEl;
+		expect(firstItem).toBeTruthy();
+		const sizeSpan = firstItem.querySelector(".rpi-size") as FakeEl;
+		expect(sizeSpan.textContent).toContain("6.5mm");
+		expect(sizeSpan.textContent).not.toContain("0mm");
+
+		// 点击列表条目 → 自动按双轴 MPP 恢复草稿框（650×780）并启用导出按钮
+		const infoEl = firstItem.querySelector(".ri-info") as FakeEl;
+		infoEl.dispatch("click");
+
+		const share = w.HP_SHARE as {
+			state: { roiMode: number | null; roi: { x: number; y: number; w: number; h: number } };
+			exportCrop: () => void;
+		};
+		expect(share.state.roiMode).toBe(6.5);
+		expect(share.state.roi).toMatchObject({ x: 225, y: -97, w: 650, h: 780 });
+		expect(exportBtn.disabled).toBe(false);
+		expect(saveBtn.disabled).toBe(false);
+
+		share.exportCrop();
+		for (let i = 0; i < 12; i++) await Promise.resolve();
+		expect(cropUrls.some((u) => u.includes("x=225&y=-97&w=650&h=780"))).toBe(true);
+	});
 });
 
 describe("主站回归：旋转/镜像拖拽、锁比例拖柄与 390px 窄屏面板", () => {
+	it("Major 4：180° 旋转（含镜像）默认缩放及全屏大框下，#anno-obj-toolbar 绝不遮挡可见四角手柄中心", async () => {
+		const h = await bootNarrowMainApp();
+		const doc = h.doc;
+		const st = h.hooks.viewerState as unknown as {
+			roi: { x: number; y: number; w: number; h: number };
+			rotation: number;
+			flipped: boolean;
+		};
+		const viewerEl = doc.getElementById("viewer");
+		viewerEl.clientWidth = 1540;
+		viewerEl.clientHeight = 980;
+		(h.viewer.viewport as Record<string, unknown>).getContainerSize = () => ({ x: 1540, y: 980 });
+		(h.viewer.viewport as Record<string, unknown>).setRotation = () => {};
+
+		// 开启矩形工具与 6.5mm 草稿框以创建 #anno-obj-toolbar
+		doc.getElementById("roi-rect-btn").dispatch("click");
+		const preset = doc.getElementById("roi-preset-select");
+		preset.value = "6.5";
+		preset.dispatch("change");
+		const toolbar = doc.created.filter((e) => e.id === "anno-obj-toolbar").pop() as FakeEl;
+		expect(toolbar).toBeTruthy();
+		toolbar.offsetWidth = 240;
+		toolbar.offsetHeight = 46;
+
+		function assertClearOfCorners(
+			corners: Array<[number, number]>,
+			barLeft: number,
+			barTop: number,
+			barW: number,
+			barH: number,
+			minMargin = 6,
+		) {
+			for (const [cx, cy] of corners) {
+				const overlaps =
+					barLeft < cx + minMargin &&
+					barLeft + barW > cx - minMargin &&
+					barTop < cy + minMargin &&
+					barTop + barH > cy - minMargin;
+				expect(overlaps, `toolbar (${barLeft},${barTop},${barW}x${barH}) overlaps corner (${cx},${cy})`).toBe(false);
+			}
+		}
+
+		// 场景 A（1540×980 默认缩放 + 180° 旋转，上下撑满但左右有余）&
+		// 场景 B（放大至四侧均放不下，必须落入框内避开四角/四边手柄）
+		for (const flipped of [false, true]) {
+			st.rotation = 180;
+			st.flipped = flipped;
+			(h.viewer.viewport as Record<string, unknown>).getFlip = () => flipped;
+
+			// 场景 A：650×650 框投影到屏幕 x=356..1184, y=20..960（180° 旋转映射）
+			st.roi = { x: 225, y: -32, w: 650, h: 650 };
+			(h.viewer.viewport as Record<string, unknown>).imageToViewerElementCoordinates = (pt: { x: number; y: number }) => {
+				// 180° 旋转：图像 (225,-32)→右下，(875,618)→左上 (356,20)
+				const nx = (pt.x - 225) / 650;
+				const ny = (pt.y - (-32)) / 650;
+				const sxUnflipped = 1184 - nx * 828;
+				const sy = 960 - ny * 940;
+				return { x: sxUnflipped, y: sy };
+			};
+			(h.viewer.viewport as Record<string, unknown>).getRotation = () => 180;
+			// 通过触发 rotate-btn（90°→180°）走真实 rotate() → updateRoiOverlay() → updateAnnoToolbarPos()
+			st.rotation = 90;
+			doc.getElementById("rotate-btn").dispatch("click");
+			expect(st.rotation).toBe(180);
+			const leftA = parseInt(toolbar.style.left || "0", 10);
+			const topA = parseInt(toolbar.style.top || "0", 10);
+			// 计算可见四角（imgToCanvas 在 flipped=true 时做 1540 - sx）
+			const cornersA: Array<[number, number]> = [
+				[flipped ? 1540 - 1184 : 356, 20],
+				[flipped ? 1540 - 356 : 1184, 20],
+				[flipped ? 1540 - 356 : 1184, 960],
+				[flipped ? 1540 - 1184 : 356, 960],
+			];
+			assertClearOfCorners(cornersA, leftA, topA, 240, 46, 6);
+			expect(leftA).toBeGreaterThanOrEqual(8);
+			expect(leftA + 240).toBeLessThanOrEqual(1532);
+			expect(topA).toBeGreaterThanOrEqual(8);
+			expect(topA + 46).toBeLessThanOrEqual(972);
+
+			// 场景 B：框充满整个视口（10..1530 × 10..970），四侧均放不下必须落入内部居中避让四角柄
+			(h.viewer.viewport as Record<string, unknown>).imageToViewerElementCoordinates = (pt: { x: number; y: number }) => {
+				const nx = (pt.x - 225) / 650;
+				const ny = (pt.y - (-32)) / 650;
+				return { x: 1530 - nx * 1520, y: 970 - ny * 960 };
+			};
+			st.rotation = 90;
+			doc.getElementById("rotate-btn").dispatch("click");
+			const leftB = parseInt(toolbar.style.left || "0", 10);
+			const topB = parseInt(toolbar.style.top || "0", 10);
+			const cornersB: Array<[number, number]> = [
+				[10, 10], [1530, 10], [1530, 970], [10, 970],
+			];
+			assertClearOfCorners(cornersB, leftB, topB, 240, 46, 18);
+		}
+	});
+
 	it("Major 6 + Minor 10 + Minor 11：旋转/镜像拖拽与叠加层级、锁比例拖柄缩放、390px 面板不溢出", async () => {
 		const styleCss = readFileSync(resolve(here, "../../static/style.css"), "utf8");
 		const shareCss = readFileSync(resolve(here, "../../static/share.css"), "utf8");

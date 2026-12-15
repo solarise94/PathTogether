@@ -3271,6 +3271,7 @@
     viewer.viewport.setRotation(state.rotation);
     updateRoiOverlay();
     redrawAnnoCanvas();
+    if (annoToolbarEl && !annoToolbarEl.hidden) updateAnnoToolbarPos();
   }
   function flip() {
     if (!viewer || !viewer.viewport || !viewer.viewport.toggleFlip) return;
@@ -3281,6 +3282,7 @@
     syncBaseThumb();
     redrawAnnoCanvas();
     updateRoiOverlay();
+    if (annoToolbarEl && !annoToolbarEl.hidden) updateAnnoToolbarPos();
   }
   function reset() {
     if (!viewer || !viewer.viewport) return;
@@ -8715,23 +8717,61 @@
     annoToolbarMenuEl = menu;
   }
 
-  // 工具条定位：对象上方、靠左对齐外接框；顶部放不下翻到对象下方/内部；
-  // 左右 clamp 在视窗内（§6.1 出视窗翻转）。
+  // 工具条定位：优先放在可见外接框外侧（上/下/右/左，避开手柄外扩半径与 DOM 标签）；
+  // 四侧视口都放不下而必须落入对象内部时，避开四角与四边手柄热点区域（保留 ≥24px 边缘安全区），
+  // 绝不覆盖角柄中心（含 180° 旋转及水平镜像）。
   function updateAnnoToolbarPos() {
     if (!annoToolbarEl || annoToolbarEl.hidden || !viewer) return;
     var target = annoToolbarTarget();
     if (!target) { annoToolbarEl.hidden = true; return; }
-    var bb;
+    var bb = null;
+    var rawBB = null;
+    var handlePts = [];
+
+    function pushRectHandles(quad) {
+      if (!quad || quad.length < 4) return;
+      for (var i = 0; i < 4; i++) {
+        var a = quad[i], b = quad[(i + 1) % 4];
+        handlePts.push([a[0], a[1]]);
+        handlePts.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+      }
+    }
+
     if (target === "draft") {
       var r = state.roi;
       var q = AG.rectQuad(r.x, r.y, r.w, r.h, imgToCanvas);
-      bb = AG.quadBBox(q);
-      // DOM 标签 #roi-box .roi-label 位于框上方 24px，一并避开
-      if (bb) bb = { x: bb.x, y: bb.y - 24, w: bb.w, h: bb.h + 24 };
+      rawBB = AG.quadBBox(q);
+      pushRectHandles(q);
+      bb = rawBB;
+      // DOM 标签 #roi-box .roi-label 在 0° 时位于框上方 24px；180° 旋转后翻到框下方 24px
+      var rotDeg = ((Number(state.rotation) || 0) % 360 + 360) % 360;
+      if (bb) {
+        if (rotDeg === 0) bb = { x: bb.x, y: bb.y - 24, w: bb.w, h: bb.h + 24 };
+        else if (rotDeg === 180) bb = { x: bb.x, y: bb.y, w: bb.w, h: bb.h + 24 };
+      }
     } else {
       bb = itemScreenBBox(target);
+      var typ = target.type || "rect";
+      if (typ === "rect") {
+        var sq = rectScreenQuad(target);
+        rawBB = sq.bbox;
+        pushRectHandles(sq.quad);
+      } else if (typ === "arrow") {
+        var p1 = imgToCanvas(target.x1, target.y1);
+        var p2 = imgToCanvas(target.x2, target.y2);
+        handlePts.push([p1.x, p1.y], [p2.x, p2.y]);
+        rawBB = AG.quadBBox([[p1.x, p1.y], [p2.x, p2.y]]);
+      } else if (Array.isArray(target.points) && target.points.length) {
+        var pts = target.points.map(function (pt) {
+          var c = imgToCanvas(pt[0], pt[1]);
+          return [c.x, c.y];
+        });
+        rawBB = AG.quadBBox(pts);
+        if (typ === "polygon") handlePts = pts;
+      }
+      if (!rawBB) rawBB = bb;
     }
-    if (!bb) { annoToolbarEl.hidden = true; return; }
+    if (!bb || !rawBB) { annoToolbarEl.hidden = true; return; }
     var tw = annoToolbarEl.offsetWidth, th = annoToolbarEl.offsetHeight;
     if (!tw) {  // display 前测量：先挂上再量
       annoToolbarEl.style.visibility = "hidden";
@@ -8739,10 +8779,99 @@
       annoToolbarEl.style.visibility = "";
     }
     var vw = viewer.container.clientWidth, vh = viewer.container.clientHeight;
-    var x = clamp(bb.x, 8, Math.max(8, vw - tw - 8));
-    var y = bb.y - th - 8;
-    if (y < 8) y = bb.y + bb.h + 8;                       // 上方放不下 → 下方
-    if (y + th > vh - 8 || y < 8) y = clamp(bb.y + 8, 8, Math.max(8, vh - th - 8)); // 仍放不下/超视口 → 视口内夹取
+    var PAD = 8;
+    var maxX = Math.max(PAD, vw - tw - PAD);
+    var maxY = Math.max(PAD, vh - th - PAD);
+
+    function inView(cx, cy) {
+      return cx >= PAD && cy >= PAD && (cx + tw) <= (vw - PAD) && (cy + th) <= (vh - PAD);
+    }
+    function hitsHandle(cx, cy, radius) {
+      for (var i = 0; i < handlePts.length; i++) {
+        var hx = handlePts[i][0], hy = handlePts[i][1];
+        if (cx < hx + radius && (cx + tw) > hx - radius &&
+            cy < hy + radius && (cy + th) > hy - radius) {
+          return true;
+        }
+      }
+      return false;
+    }
+    function minHandleDist(cx, cy) {
+      if (!handlePts.length) return Infinity;
+      var best = Infinity;
+      for (var i = 0; i < handlePts.length; i++) {
+        var hx = handlePts[i][0], hy = handlePts[i][1];
+        var dx = hx < cx ? (cx - hx) : (hx > cx + tw ? hx - (cx + tw) : 0);
+        var dy = hy < cy ? (cy - hy) : (hy > cy + th ? hy - (cy + th) : 0);
+        var d = Math.hypot(dx, dy);
+        if (d < best) best = d;
+      }
+      return best;
+    }
+
+    // 1. 优先放在对象可见外接框外侧：上方 → 下方 → 右侧 → 左侧（避开手柄外扩半径 6px）
+    var xBase = clamp(bb.x, PAD, maxX);
+    var yMid = clamp(rawBB.y + (rawBB.h - th) / 2, PAD, maxY);
+    var outerCandidates = [
+      { x: xBase, y: bb.y - th - 8 },
+      { x: xBase, y: bb.y + bb.h + 8 },
+      { x: rawBB.x + rawBB.w + 10, y: yMid },
+      { x: rawBB.x - tw - 10, y: yMid },
+    ];
+    var chosen = null;
+    for (var oi = 0; oi < outerCandidates.length; oi++) {
+      var oc = outerCandidates[oi];
+      if (inView(oc.x, oc.y) && !hitsHandle(oc.x, oc.y, 7)) {
+        chosen = oc;
+        break;
+      }
+    }
+
+    // 2. 四侧视口均放不下时，落入可见交集内部并避开四角/四边手柄（≥24px 边缘安全区）
+    if (!chosen) {
+      var visL = Math.max(rawBB.x, PAD);
+      var visR = Math.min(rawBB.x + rawBB.w, vw - PAD);
+      var visT = Math.max(rawBB.y, PAD);
+      var visB = Math.min(rawBB.y + rawBB.h, vh - PAD);
+      var INNER = 24;
+      var cxCenter = clamp((visL + visR - tw) / 2, PAD, maxX);
+      var cyCenter = clamp((visT + visB - th) / 2, PAD, maxY);
+      var innerCandidates = [
+        { x: cxCenter, y: cyCenter },
+        { x: cxCenter, y: clamp(Math.max(visT, rawBB.y + INNER), PAD, maxY) },
+        { x: cxCenter, y: clamp(Math.min(visB - th, rawBB.y + rawBB.h - INNER - th), PAD, maxY) },
+        { x: clamp(Math.max(visL, rawBB.x + INNER), PAD, maxX), y: clamp(Math.max(visT, rawBB.y + INNER), PAD, maxY) },
+        { x: clamp(Math.min(visR - tw, rawBB.x + rawBB.w - INNER - tw), PAD, maxX), y: clamp(Math.max(visT, rawBB.y + INNER), PAD, maxY) },
+        { x: clamp((vw - tw) / 2, PAD, maxX), y: clamp((vh - th) / 2, PAD, maxY) },
+      ];
+      for (var ii = 0; ii < innerCandidates.length; ii++) {
+        if (!hitsHandle(innerCandidates[ii].x, innerCandidates[ii].y, 18)) {
+          chosen = innerCandidates[ii];
+          break;
+        }
+      }
+      if (!chosen) {
+        for (var ij = 0; ij < innerCandidates.length; ij++) {
+          if (!hitsHandle(innerCandidates[ij].x, innerCandidates[ij].y, 7)) {
+            chosen = innerCandidates[ij];
+            break;
+          }
+        }
+      }
+      if (!chosen) {
+        var bestDist = -1;
+        for (var ik = 0; ik < innerCandidates.length; ik++) {
+          var d = minHandleDist(innerCandidates[ik].x, innerCandidates[ik].y);
+          if (d > bestDist) {
+            bestDist = d;
+            chosen = innerCandidates[ik];
+          }
+        }
+      }
+    }
+
+    var x = clamp(chosen ? chosen.x : xBase, PAD, maxX);
+    var y = clamp(chosen ? chosen.y : (bb.y + 8), PAD, maxY);
     annoToolbarEl.style.left = Math.round(x) + "px";
     annoToolbarEl.style.top = Math.round(y) + "px";
   }

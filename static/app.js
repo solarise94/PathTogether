@@ -2697,6 +2697,7 @@
         updateDocTitle(slideDisplayName(state.slide) || info.name);
         updateMppSetterVisibility();
         exitRoi();
+        clearEditItem();
         // Wave 3（普通图片兼容）：缺物理标尺（mpp_source="missing"）时单位区
         // 直接落到 px 并禁用 mm/µm 预设——首次打开即可进行像素操作，不要求
         // 先填写虚假标尺；显式 setMpp 后由 syncUnitAvailability 重新放开。
@@ -2754,6 +2755,7 @@
         armTempViewTimer(state.slide);
         updateCanvasSlideLabel();
         syncAnnoExportBtn();
+        syncSaveBtnState();
         // 反馈记录器（§3）：打开切片记入 nav 事件并更新快照的当前切片
         fbRecSetSlide(info.slide_id || info.name || null);
         fbRecLog("nav", { slide_id: info.slide_id || info.name || null, phase: "slide_open" });
@@ -3130,7 +3132,9 @@
     countHighlight = null;
     state.mppX = null;
     state.roiMode = null;
+    clearEditItem();
     syncAnnoExportBtn();
+    syncSaveBtnState();
     clearTempViewTimer();
     // 复位换片标记：随后的 viewer.close 是显式清屏，close 处理器会连桥接
     // 层一起清理（临时查看到期必须同时清掉保留的背景/预览，§4.2.8）
@@ -3438,6 +3442,7 @@
     els.roiRectBtn.setAttribute("aria-expanded", "true");
     if (viewer) viewer.setMouseNavEnabled(false);
     updateRoiButtons();
+    syncSaveBtnState();
     updateCtxBar();
     toast(t("roi.rect.tip"), "info");
     updateResearchBusy();  // P3：矩形工具激活取消稳定观察检测
@@ -3467,7 +3472,7 @@
     if (els.roiSummary) els.roiSummary.hidden = true;
     if (viewer) viewer.setMouseNavEnabled(true);
     updateRoiButtons();
-    els.saveBtn.disabled = true;
+    syncSaveBtnState();
     els.saveAnnoBtn.disabled = true;
     updateCtxBar();
   }
@@ -3524,7 +3529,7 @@
     placeRectAtCenter(cx, cy, px.w, px.h);
     createRoiBox();
     updateRoiOverlay();
-    els.saveBtn.disabled = false;
+    syncSaveBtnState();
     els.saveAnnoBtn.disabled = false;
   }
 
@@ -3984,7 +3989,7 @@
       createRoiBox();
       updateRoiOverlay();
       if (state.roi.w > 0) {
-        els.saveBtn.disabled = false;
+        syncSaveBtnState();
         els.saveAnnoBtn.disabled = false;
       }
       viewer.setMouseNavEnabled(true);
@@ -4024,6 +4029,7 @@
     }
     viewer.setMouseNavEnabled(true);
     setDrawPhase("idle");
+    syncSaveBtnState();
     return true;
   }
 
@@ -4069,7 +4075,7 @@
       roiBox = null;
       closeAnnoToolbar(); // 框已移除：就近浮条不能留着无主漂浮
     }
-    if (els.saveBtn) els.saveBtn.disabled = true;
+    syncSaveBtnState();
     if (els.saveAnnoBtn) els.saveAnnoBtn.disabled = true;
     setDrawUnsaved(false);
     syncRoiSettings();
@@ -4227,11 +4233,73 @@
   }
 
   // ---------- 保存图片（裁剪） ----------
+  var saveCropBusy = false;
+
+  // 判断某标注是否为可导出图片的有效矩形（兼容部分越界、要求与切片有 >=1x1px 交集）
+  function isExportableRectItem(it) {
+    if (!it || !state.slide) return false;
+    if ((it.type || "rect") !== "rect") return false;
+    var x = Number(it.x), y = Number(it.y);
+    var w = rectItemW(it), h = rectItemH(it);
+    if (!isFinite(x) || !isFinite(y) || !(w > 0) || !(h > 0)) return false;
+    var W = Number(state.slide.width), H = Number(state.slide.height);
+    if (W > 0 && H > 0 && !intersectRectWithSlide({ x: x, y: y, w: w, h: h }, W, H)) {
+      return false;
+    }
+    return true;
+  }
+
+  // 解析当前「保存图片」导出目标：优先活动矩形草稿，其次当前选中的已保存矩形标注
+  function getExportableRectTarget() {
+    if (!state.slide) return null;
+    var W = Number(state.slide.width), H = Number(state.slide.height);
+    if (rectToolActive() && state.roi && state.roi.w > 0 && state.roi.h > 0) {
+      var dr = { x: state.roi.x, y: state.roi.y, w: state.roi.w, h: state.roi.h };
+      if (!(W > 0 && H > 0) || intersectRectWithSlide(dr, W, H)) {
+        return { source: "draft", rect: dr };
+      }
+    }
+    if (isExportableRectItem(editItem)) {
+      return {
+        source: "selected",
+        rect: {
+          x: Number(editItem.x),
+          y: Number(editItem.y),
+          w: rectItemW(editItem),
+          h: rectItemH(editItem),
+        },
+      };
+    }
+    return null;
+  }
+
+  // 统一同步顶栏「保存图片」（#save-btn）的启用态与动态悬停提示
+  function syncSaveBtnState() {
+    if (!els.saveBtn) return;
+    var target = getExportableRectTarget();
+    els.saveBtn.disabled = saveCropBusy || !target;
+    var titleKey = saveCropBusy
+      ? "export.busy"
+      : (!target
+          ? "tb.save.img.disabled"
+          : (target.source === "draft" ? "tb.save.img.draft" : "tb.save.img.selected"));
+    els.saveBtn.title = t(titleKey);
+    if (els.saveBtn.setAttribute) {
+      els.saveBtn.setAttribute("data-i18n-title", titleKey);
+    }
+  }
+
   function saveCrop() {
-    if (!state.slide || !rectToolActive()) return;
-    var r = state.roi;
+    if (saveCropBusy) return;
+    var target = getExportableRectTarget();
+    if (!state.slide || !target) {
+      syncSaveBtnState();
+      return;
+    }
+    var r = target.rect;
     // P2 合同 §4：crop 走 /api/slides/<id>/crop（ID 通道）；旧后端按名
     var ref = state.slide.id || state.slide.name;
+    var slideNameSnap = state.slide.original_filename || state.slide.name || "slide";
     // Batch 4（§4.4）：多通道切片 crop 与屏幕瓦片同 render_token（服务端用同
     // 一 context 合成，且像素预算按启用通道数计）；RGB/legacy 不带参数
     var token = (channelCtrl && channelCtrl.isMultichannel())
@@ -4239,10 +4307,15 @@
     var url = slideCropUrl(ref, r, token);
     var fp8 = ((channelCtrl && channelCtrl.getFingerprint()) || "").slice(0, 8);
     var multi = !!(channelCtrl && channelCtrl.isMultichannel() && token);
-    var originalText = els.saveBtn.textContent;
-    els.saveBtn.textContent = t("export.busy");
-    els.saveBtn.disabled = true;
-    apiFetch(url)
+    saveCropBusy = true;
+    if (els.saveBtn) els.saveBtn.textContent = t("export.busy");
+    syncSaveBtnState();
+    if (annoToolbarEl && annoToolbarTarget()) {
+      var wasHiddenStart = annoToolbarEl.hidden;
+      renderAnnoToolbar();
+      if (wasHiddenStart) annoToolbarEl.hidden = true;
+    }
+    return apiFetch(url)
       .then(function (res) {
         if (!res.ok) {
           return res.json().then(function (j) {
@@ -4252,8 +4325,7 @@
         return res.blob();
       })
       .then(function (blob) {
-        var stem = (state.slide.original_filename || state.slide.name)
-          .replace(/\.[^.]+$/, "");
+        var stem = slideNameSnap.replace(/\.[^.]+$/, "");
         // 下载文件名与后端 Content-Disposition 同形：含宽高 + 多通道 fp 前 8 位
         var fname = stem + "_x" + Math.round(r.x) + "_y" + Math.round(r.y) +
           "_" + Math.round(r.w) + "x" + Math.round(r.h) + "px" +
@@ -4271,8 +4343,14 @@
       })
       .catch(function (e) { toast(t("export.fail2", { s: e.message }), "error"); })
       .finally(function () {
-        els.saveBtn.textContent = originalText;
-        els.saveBtn.disabled = !rectToolActive();
+        saveCropBusy = false;
+        if (els.saveBtn) els.saveBtn.textContent = t("tb.save.img");
+        syncSaveBtnState();
+        if (annoToolbarEl && annoToolbarTarget()) {
+          var wasHiddenEnd = annoToolbarEl.hidden;
+          renderAnnoToolbar();
+          if (wasHiddenEnd) annoToolbarEl.hidden = true;
+        }
       });
   }
 
@@ -7512,6 +7590,7 @@
     redrawAnnoCanvas();
     openAnnoToolbar();
     openEditCard(it);
+    syncSaveBtnState();
   }
 
   function clearEditItem() {
@@ -7522,6 +7601,7 @@
     closeAnnoToolbar();
     closeEditCard();
     redrawAnnoCanvas();
+    syncSaveBtnState();
   }
 
   // ---------- 显示全部标记（切换画布层显隐） ----------
@@ -7767,7 +7847,7 @@
         setDrawUnsaved(true);
         if (draft.kind === "rect") {
           if (els.saveAnnoBtn) els.saveAnnoBtn.disabled = false; // 允许按钮重试
-          if (els.saveBtn) els.saveBtn.disabled = false;         // 裁剪导出不受保存失败影响
+          syncSaveBtnState();                                    // 裁剪导出不受保存失败影响
         } else {
           restorePreviewFromDraft(retryDraft);
         }
@@ -7787,6 +7867,7 @@
     syncAnnoAllBtns();
     redrawAnnoCanvas();
     updateCtxBar();
+    syncSaveBtnState();
     // §3.3 narrow 档「只留当前工具」：激活的绘制工具所在组保留在主行
     applyToolbarTier();
     toast(mode === "arrow" ? t("draw.arrow.tip") : t("draw.free.tip"), "info");
@@ -7806,6 +7887,7 @@
     if (viewer) viewer.setMouseNavEnabled(true);
     redrawAnnoCanvas();
     updateCtxBar();
+    syncSaveBtnState();
     applyToolbarTier();
     updateResearchBusy();  // P3
   }
@@ -8138,6 +8220,8 @@
         d.item.__vertexEditStart = snapshotGeom(d.item);
       }
     }
+    syncSaveBtnState();
+    if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
   }
 
   // 工单 D：编辑拖拽被打断 → 恢复拖前几何（本地快照），不保留半截修改
@@ -8161,6 +8245,8 @@
     if (viewer) viewer.setMouseNavEnabled(true);
     redrawAnnoCanvas();
     updateAnnoToolbarPos();
+    syncSaveBtnState();
+    if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
   }
 
   // 完成绘制（工单 D）：几何无效 → 只撤当前草稿（留在工具内，QuPath 习惯）；
@@ -8542,11 +8628,17 @@
       el.appendChild(annoToolbarButton("aot-readonly", "🔒 " + t("anno.lock.readonly"),
         t("anno.lock.readonly.tip"), null, true));
       el.appendChild(annoAiAttachToolbarButton(it));
+      if (els.saveBtn && isExportableRectItem(it)) {
+        el.appendChild(annoToolbarButton("aot-save-img",
+          saveCropBusy ? t("export.busy") : t("tb.save.img"),
+          saveCropBusy ? t("export.busy") : t("tb.save.img.selected"),
+          function () { saveCrop(); }, saveCropBusy));
+      }
       el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
         function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
       return;
     }
-    // AI 待复核：[接受] [编辑备注] [✨ 加入 AI 对话] [⋯]
+    // AI 待复核：[接受] [编辑备注] [✨ 加入 AI 对话] [保存图片(仅矩形)] [⋯]
     if (itemIsAiPending(it)) {
       el.appendChild(annoToolbarButton("aot-accept", "✓ " + t("anno.review.accept"),
         t("anno.review.accept.tip"), function () { reviewAnnotation(it, "accept"); }));
@@ -8560,6 +8652,12 @@
     // ✨ 加入 AI 对话：主条目（UX 改版 2026-10-18：从 ⋯ 提到工具条；锁定
     // 移入 ⋯）。冻结与发射在**点击时刻**执行——菜单打开不再预冻结。
     el.appendChild(annoAiAttachToolbarButton(it));
+    if (els.saveBtn && isExportableRectItem(it)) {
+      el.appendChild(annoToolbarButton("aot-save-img",
+        saveCropBusy ? t("export.busy") : t("tb.save.img"),
+        saveCropBusy ? t("export.busy") : t("tb.save.img.selected"),
+        function () { saveCrop(); }, saveCropBusy));
+    }
     // 锁定/解锁移入 ⋯ 菜单（openAnnoToolbarMenu），工具条不再占位。
     el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
       function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
@@ -9169,6 +9267,7 @@
     }
     redrawAnnoCanvas();
     updateAnnoToolbarPos();
+    syncSaveBtnState();
   }
 
   function onViewerArrowNudge(e) {
@@ -9664,8 +9763,10 @@
         editItem = null;
         state.focusAnno = null;
         editing = false;
+        if (typeof closeAnnoToolbar === "function") closeAnnoToolbar();
         rebuildFlatItems();
         redrawAnnoCanvas();
+        if (typeof syncSaveBtnState === "function") syncSaveBtnState();
         if (annoPanelOpen) renderAnnoPanel(annos);
       })
       .catch(function (e) {
@@ -9685,8 +9786,10 @@
         editItem = null;
         state.focusAnno = null;
         editing = false;
+        if (typeof closeAnnoToolbar === "function") closeAnnoToolbar();
         rebuildFlatItems();
         redrawAnnoCanvas();
+        if (typeof syncSaveBtnState === "function") syncSaveBtnState();
         annoListError = { status: (e && e.status) || 0 };
         // 「显示全部标记」无数据可叠加保持禁用；面板钮放开，用户可打开面板
         // 看到显式错误并重试（修复前按钮永禁用 + 面板显示「暂无标注」）
@@ -9795,7 +9898,12 @@
             closeAnnoToolbar();
           }
         }
-        if (editItem && flatItems.indexOf(editItem) < 0) { editItem = null; editing = false; }
+        if (editItem && flatItems.indexOf(editItem) < 0) {
+          editItem = null;
+          editing = false;
+          if (typeof closeAnnoToolbar === "function") closeAnnoToolbar();
+        }
+        if (typeof syncSaveBtnState === "function") syncSaveBtnState();
         // focusAnno 引用失效（flatItems 重建）→ 清空，恢复显示全部
         if (state.focusAnno && flatItems.indexOf(state.focusAnno) < 0) { state.focusAnno = null; }
         // 面板已开着：随数据刷新重渲——乐观更新（如删除）只画到刷新落地为
@@ -10266,6 +10374,7 @@
       closeEditCard();      // 不弹编辑卡（仅点击行，非"编辑"按钮）
       openAnnoToolbar();
       redrawAnnoCanvas();
+      syncSaveBtnState();
     }
     return match;           // 供 jumpAndEditAnno 复用匹配结果
   }
@@ -10450,6 +10559,7 @@
         editBeforeSnapshot = null;
         closeAnnoToolbar();
         closeEditCard();
+        syncSaveBtnState();
         refreshCurrentAnnotations();
         loadAnnotationsIndex().then(function () {
           renderFolderBrowser();
@@ -10467,6 +10577,7 @@
           editBeforeSnapshot = null;
           closeAnnoToolbar();
           closeEditCard();
+          syncSaveBtnState();
           refreshCurrentAnnotations();
         } else if (e && e.conflict) {
           // revision_conflict：保留本地修改草稿（编辑卡与本地几何不动），
@@ -10487,7 +10598,9 @@
   function cancelAdminEdit(it) {
     editItem = null;
     editing = false;
+    closeAnnoToolbar();
     closeEditCard();
+    syncSaveBtnState();
     refreshCurrentAnnotations();
   }
 
@@ -10557,7 +10670,9 @@
            (editItem.type || "rect") === (it.type || "rect")))) {
         editItem = null;
         editing = false;
+        closeAnnoToolbar();
         closeEditCard();
+        syncSaveBtnState();
       }
       // focusAnno 若指向被删项（按引用或 token+ts+type 判定）→ 清空恢复显示全部
       if (state.focusAnno && (state.focusAnno === it ||
@@ -16386,6 +16501,7 @@
     if (els.annoAllToggle) els.annoAllToggle.addEventListener("click", toggleAnnoAll);
     if (els.annoExportBtn) els.annoExportBtn.addEventListener("click", exportAnnotations);
     syncAnnoExportBtn();
+    syncSaveBtnState();
     els.annoArrowBtn.addEventListener("click", function () { toggleDrawMode("arrow"); });
     els.annoFreeBtn.addEventListener("click", function () { toggleDrawMode("freehand"); });
     // 升级 C：单一矩形入口 + 紧凑设置区（旧 6/6.5 分段/滑块已移除）
@@ -17641,6 +17757,15 @@
       freezeDraftAttachPayload: freezeDraftAttachPayload,
       isRectOutOfBounds: isRectOutOfBounds,
       intersectRectWithSlide: intersectRectWithSlide,
+      syncSaveBtnState: syncSaveBtnState,
+      getExportableRectTarget: getExportableRectTarget,
+      saveCrop: saveCrop,
+      selectEditItem: selectEditItem,
+      clearEditItem: clearEditItem,
+      jumpToAnno: jumpToAnno,
+      deleteAnnoItem: deleteAnnoItem,
+      discardRectDraft: discardRectDraft,
+      exitRoi: exitRoi,
     };
   }
 
@@ -17650,6 +17775,8 @@
     try {
       updateRoiBoxLabel();
       updateRoiSummary();
+      syncSaveBtnState();
+      if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
     } catch (e) {}
     try {
       // 文件夹浏览器 / 分享列表（只要数据已加载就重渲）

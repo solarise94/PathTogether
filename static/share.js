@@ -453,6 +453,7 @@
       els.saveRoiBtn.disabled = !canSaveCurrentRoiDraft();
       if (!editItem && annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
     }
+    syncExportBtnState();
   }
 
   function renderChips() {
@@ -555,6 +556,7 @@
     els.currentSlide.title = (info.original_filename || info.name || slideTitle) + (info.note ? " · " + info.note : "");
     updateMppSetterVisibility();
     exitRoi();
+    clearEditItem();
     // Wave 3（普通图片兼容）：无物理标尺切片禁用毫米预设入口（提示文案按
     // 「普通图片无物理标尺」方向，不引导去填 mpp——那不会改变服务端判定）
     syncRoiScaleAvailability();
@@ -881,7 +883,7 @@
     state.roi.side = newW;
 
     els.saveRoiBtn.disabled = !canSaveCurrentRoiDraft();
-    els.exportBtn.disabled = false;
+    syncExportBtnState();
     createRoiBox();
     updateRoiOverlay();
     updateRoiButtons();
@@ -902,7 +904,7 @@
     roiBox = null;
     updateRoiButtons();
     els.saveRoiBtn.disabled = true;
-    els.exportBtn.disabled = true;
+    syncExportBtnState();
     updateCtxBar();
   }
 
@@ -1051,7 +1053,7 @@
     state.roi.h = rh;
     state.roi.side = rw;
     els.saveRoiBtn.disabled = !canSaveCurrentRoiDraft();
-    els.exportBtn.disabled = false;
+    syncExportBtnState();
     createRoiBox();
     updateRoiOverlay();
     updateRoiButtons();
@@ -1244,11 +1246,80 @@
   }
 
   // ---------- 导出图片（裁剪） ----------
+  var exportCropBusy = false;
+
+  function intersectRectWithSlide(r, W, H) {
+    if (!r || !(W > 0) || !(H > 0)) return null;
+    var x0 = Math.max(0, Math.round(r.x));
+    var y0 = Math.max(0, Math.round(r.y));
+    var x1 = Math.min(W, Math.round(r.x + r.w));
+    var y1 = Math.min(H, Math.round(r.y + r.h));
+    if (x1 <= x0 || y1 <= y0) return null;
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  function isExportableShareRectItem(it) {
+    if (!it || !state.slide) return false;
+    if ((it.type || "rect") !== "rect") return false;
+    var x = Number(it.x), y = Number(it.y);
+    var w = rectItemW(it), h = rectItemH(it);
+    if (!isFinite(x) || !isFinite(y) || !(w > 0) || !(h > 0)) return false;
+    var W = Number(state.slide.width), H = Number(state.slide.height);
+    if (W > 0 && H > 0 && !intersectRectWithSlide({ x: x, y: y, w: w, h: h }, W, H)) {
+      return false;
+    }
+    return true;
+  }
+
+  function getExportableShareRectTarget() {
+    if (!state.slide) return null;
+    var W = Number(state.slide.width), H = Number(state.slide.height);
+    if (hasActiveRoiDraft()) {
+      var dr = { x: state.roi.x, y: state.roi.y, w: roiW(), h: roiH() };
+      if (!(W > 0 && H > 0) || intersectRectWithSlide(dr, W, H)) {
+        return { source: "draft", rect: dr, presetMm: state.roiMode };
+      }
+    }
+    if (isExportableShareRectItem(editItem)) {
+      return {
+        source: "selected",
+        rect: {
+          x: Number(editItem.x),
+          y: Number(editItem.y),
+          w: rectItemW(editItem),
+          h: rectItemH(editItem),
+        },
+        presetMm: matchSharePresetSizeMm(editItem),
+      };
+    }
+    return null;
+  }
+
+  function syncExportBtnState() {
+    if (!els.exportBtn) return;
+    var target = getExportableShareRectTarget();
+    els.exportBtn.disabled = exportCropBusy || !target;
+    var titleKey = exportCropBusy
+      ? "export.busy"
+      : (!target
+          ? "share.export.disabled"
+          : (target.source === "draft" ? "share.export.draft" : "share.export.selected"));
+    els.exportBtn.title = t(titleKey);
+    if (els.exportBtn.setAttribute) {
+      els.exportBtn.setAttribute("data-i18n-title", titleKey);
+    }
+  }
+
   function exportCrop() {
-    if (!state.slide || !hasActiveRoiDraft()) return;
-    var r = state.roi;
-    var rw = Math.round(roiW()), rh = Math.round(roiH());
-    var presetSnap = state.roiMode;
+    if (exportCropBusy) return;
+    var target = getExportableShareRectTarget();
+    if (!state.slide || !target) {
+      syncExportBtnState();
+      return;
+    }
+    var r = target.rect;
+    var rw = Math.round(r.w), rh = Math.round(r.h);
+    var presetSnap = target.presetMm;
     var slideSnap = {
       id: state.slide.id,
       name: state.slide.name,
@@ -1266,11 +1337,16 @@
       (multi ? "&render=" + encodeURIComponent(token) : "");
     var fp8 = ((state.channelCtrl && state.channelCtrl.getFingerprint()) || "").slice(0, 8);
 
-    var originalText = els.exportBtn.textContent;
-    els.exportBtn.textContent = t("export.busy");
-    els.exportBtn.disabled = true;
+    exportCropBusy = true;
+    if (els.exportBtn) els.exportBtn.textContent = t("export.busy");
+    syncExportBtnState();
+    if (annoToolbarEl && (editItem || (rectModeActive() && roiW() > 0 && roiH() > 0))) {
+      var wasHiddenStart = annoToolbarEl.hidden;
+      renderAnnoToolbar();
+      if (wasHiddenStart) annoToolbarEl.hidden = true;
+    }
 
-    fetch(url)
+    return fetch(url)
       .then(function (res) {
         if (!res.ok) {
           return res.json().then(function (j) {
@@ -1304,8 +1380,14 @@
       })
       .catch(function (e) { toast(t("export.fail2", { s: e.message }), "error"); })
       .finally(function () {
-        els.exportBtn.textContent = originalText;
-        els.exportBtn.disabled = !hasActiveRoiDraft();
+        exportCropBusy = false;
+        if (els.exportBtn) els.exportBtn.textContent = t("share.export");
+        syncExportBtnState();
+        if (annoToolbarEl && (editItem || (rectModeActive() && roiW() > 0 && roiH() > 0))) {
+          var wasHiddenEnd = annoToolbarEl.hidden;
+          renderAnnoToolbar();
+          if (wasHiddenEnd) annoToolbarEl.hidden = true;
+        }
       });
   }
 
@@ -1941,6 +2023,8 @@
       openAnnoToolbar();  // 只读：给一枚说明态徽章（为什么没有手柄）
       closeEditCard();
     }
+    syncExportBtnState();
+    updateCtxBar();
   }
 
   function clearEditItem() {
@@ -1950,6 +2034,8 @@
     closeAnnoToolbar();
     closeEditCard();
     redrawAnnoCanvas();
+    syncExportBtnState();
+    updateCtxBar();
   }
 
   // 编辑卡：选区面板顶部，备注 textarea + 操作按钮
@@ -2136,6 +2222,7 @@
               state.polygonVertexEdit = null;
               closeAnnoToolbar();
               closeEditCard();
+              syncExportBtnState();
               refreshRoisOnce();
             } else {
               var serverRev = (j.current && j.current.revision != null)
@@ -2160,6 +2247,7 @@
         state.polygonVertexEdit = null;
         closeAnnoToolbar();
         closeEditCard();
+        syncExportBtnState();
         refreshRoisOnce();
       })
       .catch(function (e) { toast(t("save.fail2", { e: e.message }), "error"); });
@@ -2170,7 +2258,9 @@
     // 从服务端重新拉取以恢复（最稳妥）
     editItem = null;
     state.editing = false;
+    closeAnnoToolbar();
     closeEditCard();
+    syncExportBtnState();
     loadCurrentRois();
   }
 
@@ -2434,6 +2524,12 @@
       // 只读：无可拖手柄；徽章说明原因（§6.1/§6.3）
       el.appendChild(annoToolbarButton("aot-readonly", "🔒 " + t("anno.lock.readonly"),
         t("anno.lock.readonly.tip"), null, true));
+      if (isExportableShareRectItem(it)) {
+        el.appendChild(annoToolbarButton("aot-save-img",
+          exportCropBusy ? t("export.busy") : t("share.export"),
+          exportCropBusy ? t("export.busy") : t("share.export.selected"),
+          function () { exportCrop(); }, exportCropBusy));
+      }
       el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
         function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
       return;
@@ -2445,6 +2541,12 @@
         openEditCard(it);
         redrawAnnoCanvas();
       }));
+    if (isExportableShareRectItem(it)) {
+      el.appendChild(annoToolbarButton("aot-save-img",
+        exportCropBusy ? t("export.busy") : t("share.export"),
+        exportCropBusy ? t("export.busy") : t("share.export.selected"),
+        function () { exportCrop(); }, exportCropBusy));
+    }
     el.appendChild(annoToolbarButton(
       "aot-lock" + (locked ? " on" : ""),
       locked ? "🔓 " + t("anno.lock.unlock") : "🔒 " + t("anno.lock.lock"),
@@ -2931,6 +3033,8 @@
     editDrag = null;
     if (viewer) viewer.setMouseNavEnabled(true);
     // 分享端契约保持「拖完不立即保存，等用户点保存」（编辑卡保存按钮提交）
+    syncExportBtnState();
+    if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
   }
 
   // 工单 D：编辑拖拽被打断 → 恢复拖前几何（本地快照），不保留半截修改
@@ -2953,6 +3057,8 @@
     if (viewer) viewer.setMouseNavEnabled(true);
     redrawAnnoCanvas();
     updateAnnoToolbarPos();
+    syncExportBtnState();
+    if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
   }
 
   function finishDraw() {
@@ -3064,17 +3170,18 @@
   }
 
   function loadCurrentRois() {
-    if (!state.slide) { currentRois = []; editItem = null; state.focusAnno = null; state.editing = false; closeEditCard(); redrawAnnoCanvas(); return; }
+    if (!state.slide) { currentRois = []; editItem = null; state.focusAnno = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); redrawAnnoCanvas(); syncExportBtnState(); return; }
     fetch(API + "/api/rois")
       .then(function (r) { return r.json(); })
       .then(function (rois) {
         currentRois = (rois || []).filter(roiMatchesCurrentSlide);
         // 若 editItem 已不在新列表，清除选中
-        if (editItem && currentRois.indexOf(editItem) < 0) { editItem = null; state.editing = false; closeEditCard(); }
+        if (editItem && currentRois.indexOf(editItem) < 0) { editItem = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); }
         if (state.focusAnno && currentRois.indexOf(state.focusAnno) < 0) { state.focusAnno = null; }
         redrawAnnoCanvas();
+        syncExportBtnState();
       })
-      .catch(function () { currentRois = []; editItem = null; state.editing = false; closeEditCard(); state.focusAnno = null; redrawAnnoCanvas(); });
+      .catch(function () { currentRois = []; editItem = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); state.focusAnno = null; redrawAnnoCanvas(); syncExportBtnState(); });
   }
 
   // ---------- 选区面板 ----------
@@ -3110,9 +3217,10 @@
           currentRois = [];
         }
         // 若 editItem 已不在新列表，清除选中
-        if (editItem && currentRois.indexOf(editItem) < 0) { editItem = null; state.editing = false; closeEditCard(); }
+        if (editItem && currentRois.indexOf(editItem) < 0) { editItem = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); }
         if (state.focusAnno && currentRois.indexOf(state.focusAnno) < 0) { state.focusAnno = null; }
         redrawAnnoCanvas();
+        syncExportBtnState();
       })
       .catch(function (e) { toast(e.message, "error"); });
   }
@@ -3261,8 +3369,10 @@
             currentRois.splice(i, 1);
           }
         }
+        closeAnnoToolbar();
         closeEditCard();
         redrawAnnoCanvas();
+        syncExportBtnState();
         toast(t("share.del.done"), "success");
         // ---- 后台异步同步真实状态（一次拉取，面板与画布同时刷新）----
         refreshRoisOnce();
@@ -3291,6 +3401,7 @@
       closeEditCard();
       openAnnoToolbar();
       redrawAnnoCanvas();
+      syncExportBtnState();
     };
     if (needSwitch) {
       // 一次性监听 open 完成后定位
@@ -3383,7 +3494,7 @@
   // ROI 模式或箭头/描图绘制模式任一激活时，显示底部主栏上方的上下文条
   // （标记人/备注输入 + 保存选区/导出）。桌面端不受影响（display:contents）。
   function updateCtxBar() {
-    var on = hasActiveRoiDraft() || state.drawMode != null;
+    var on = hasActiveRoiDraft() || state.drawMode != null || isExportableShareRectItem(editItem);
     document.body.classList.toggle("ctx-on", on);
   }
 
@@ -3401,6 +3512,7 @@
 
     els.saveRoiBtn.addEventListener("click", saveRoi);
     els.exportBtn.addEventListener("click", exportCrop);
+    syncExportBtnState();
     els.mppSetBtn.addEventListener("click", setMpp);
     els.mppInput.addEventListener("keydown", function (e) {
       if (e.key === "Enter") setMpp();
@@ -3511,6 +3623,8 @@
   document.addEventListener("hp-lang-change", function () {
     try {
       updateRoiBoxLabel();
+      syncExportBtnState();
+      if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
       if (currentRois && currentRois.length >= 0) renderRoiPanel(currentRois);
     } catch (e) {}
   });
@@ -3526,6 +3640,12 @@
     commitEdit: commitEdit,
     deleteRoi: deleteRoi,
     exportCrop: exportCrop,
+    syncExportBtnState: syncExportBtnState,
+    getExportableShareRectTarget: getExportableShareRectTarget,
+    selectEditItem: selectEditItem,
+    clearEditItem: clearEditItem,
+    rebuildRoi: rebuildRoi,
+    exitRoi: exitRoi,
     buildEditGeom: buildEditGeom,
     setMpp: setMpp,
     // Wave 3（普通图片兼容）：无物理标尺语义入口

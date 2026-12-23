@@ -146,7 +146,7 @@
         <button id="save-anno-btn" class="tool-btn anno-save" data-i18n-title="tb.save.anno.title" data-i18n="tb.save.anno" disabled>保存标记</button>
         {% endif %}
         {% if C.save_image %}
-        <button id="save-btn" class="tool-btn primary" data-i18n="tb.save.img" disabled>保存图片</button>
+        <button id="save-btn" class="tool-btn primary" data-i18n="tb.save.img" data-i18n-title="tb.save.img.disabled" title="请先使用矩形工具框选或选中一个矩形区域后保存图片" disabled>保存图片</button>
         {% endif %}
         {% if C.mpp %}
         <div id="mpp-setter" class="mpp-setter" style="display:none;">

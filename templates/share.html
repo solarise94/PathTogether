@@ -7,7 +7,7 @@
   {% include "_site_icons.html" %}
   <link rel="stylesheet" href="/static/share.css?v=20261215b" />
   <!-- 中英双语切换（必须在 share.js 之前加载） -->
-  <script src="/static/i18n.js?v=20261215a"></script>
+  <script src="/static/i18n.js?v=20261223a"></script>
   <!-- OpenSeadragon 5.0.1（已本地化） -->
   <script src="/static/openseadragon.min.js"></script>
 </head>
@@ -94,7 +94,7 @@
                class="roi-note-input" data-i18n-ph="share.roi.note.ph" data-i18n-title="share.roi.note.title"
                placeholder="备注（可选，气泡显示）" autocomplete="off" />
         <button id="save-roi-btn" class="tool-btn primary" disabled data-i18n="share.save.roi">保存选区</button>
-        <button id="export-btn" class="tool-btn secondary" disabled data-i18n="share.export">导出图片</button>
+        <button id="export-btn" class="tool-btn secondary" disabled data-i18n="share.export" data-i18n-title="share.export.disabled" title="请先选定矩形框或在画布/列表中选中一个矩形区域后导出图片">导出图片</button>
         <!-- mpp 手动设置区（仅 mpp 缺失/估算时由 JS 显示）：⋯ 移除后改置于此，
              桌面内联、移动端随上下文条出现 -->
         <div id="mpp-setter" class="mpp-setter" style="display:none;">
@@ -147,6 +147,6 @@
   <!-- 多通道通道着色（Batch 4）：三页面共用组件，须先于 share.js 加载 -->
   <script src="/static/viewer-encoding.js?v=20260907c"></script>
   <script src="/static/channel-controls.js?v=20260907c"></script>
-  <script src="/static/share.js?v=20261215d"></script>
+  <script src="/static/share.js?v=20261223a"></script>
 </body>
 </html>

@@ -2625,6 +2625,7 @@
     promotePreviousPreview();
     cancelSlideDeal();
     clearBaseThumb();
+    pendingAnnoSelect = null;
     var seq = ++openSlideSeq;
     slideOpenActive = seq;   // viewer.open 的同步 close 属于换片：保留连续图层
     if (cardSource) startSlideDeal(ref, seq, cardSource);
@@ -2696,6 +2697,8 @@
         //（"切片名 · PathTogether Beta"）；侧栏选中行/切片信息菜单/面板标题仍在。
         updateDocTitle(slideDisplayName(state.slide) || info.name);
         updateMppSetterVisibility();
+        pendingAnnoSelect = null;
+        if (editDrag) cancelEditDragRestore();
         exitRoi();
         clearEditItem();
         // Wave 3（普通图片兼容）：缺物理标尺（mpp_source="missing"）时单位区
@@ -3132,6 +3135,8 @@
     countHighlight = null;
     state.mppX = null;
     state.roiMode = null;
+    pendingAnnoSelect = null;
+    if (editDrag) cancelEditDragRestore();
     clearEditItem();
     syncAnnoExportBtn();
     syncSaveBtnState();
@@ -4235,9 +4240,38 @@
   // ---------- 保存图片（裁剪） ----------
   var saveCropBusy = false;
 
-  // 判断某标注是否为可导出图片的有效矩形（兼容部分越界、要求与切片有 >=1x1px 交集）
+  function activeSlideKey() {
+    return state.slide ? String(state.slide.id || state.slide.name || "") : "";
+  }
+
+  function isExplicitAnnoItem(arg) {
+    if (!arg || typeof arg !== "object") return false;
+    if (typeof arg.preventDefault === "function" || "currentTarget" in arg) return false;
+    return true;
+  }
+
+  function itemBelongsToCurrentSlide(it) {
+    if (!it || !state.slide) return false;
+    var curId = state.slide.id ? String(state.slide.id) : "";
+    var curName = state.slide.name ? String(state.slide.name) : "";
+    var hasSlideTag = !!(it.slide_id || it.slide);
+    if (it.slide_id && curId && String(it.slide_id) !== curId) return false;
+    if (it.slide && curName && String(it.slide) !== curName) return false;
+    if (currentAnnotationsSlide === state.slide && flatAnnoItems().indexOf(it) >= 0) {
+      return true;
+    }
+    if (hasSlideTag) {
+      if (it.slide_id && curId) return String(it.slide_id) === curId;
+      if (it.slide && curName) return String(it.slide) === curName;
+      return false;
+    }
+    return false;
+  }
+
+  // 判断某标注是否为可导出图片的有效矩形（须属于当前切片，兼容部分越界、要求与切片有 >=1x1px 交集）
   function isExportableRectItem(it) {
     if (!it || !state.slide) return false;
+    if (!itemBelongsToCurrentSlide(it)) return false;
     if ((it.type || "rect") !== "rect") return false;
     var x = Number(it.x), y = Number(it.y);
     var w = rectItemW(it), h = rectItemH(it);
@@ -4249,9 +4283,31 @@
     return true;
   }
 
-  // 解析当前「保存图片」导出目标：优先活动矩形草稿，其次当前选中的已保存矩形标注
-  function getExportableRectTarget() {
+  // 解析当前「保存图片」导出目标：
+  //   - 显式传入标注项时仅校验并导出该矩形（用于就近浮条，避免被活动草稿劫持）；
+  //   - 无显式入参时优先活动矩形草稿，其次当前选中的已保存矩形标注（跨片陈旧选中自动清理）。
+  function getExportableRectTarget(explicitItem) {
     if (!state.slide) return null;
+    if (isExplicitAnnoItem(explicitItem)) {
+      if (isExportableRectItem(explicitItem)) {
+        return {
+          source: "selected",
+          rect: {
+            x: Number(explicitItem.x),
+            y: Number(explicitItem.y),
+            w: rectItemW(explicitItem),
+            h: rectItemH(explicitItem),
+          },
+        };
+      }
+      if (explicitItem === editItem && !itemBelongsToCurrentSlide(explicitItem)) {
+        clearEditItem();
+      }
+      return null;
+    }
+    if (editItem && !itemBelongsToCurrentSlide(editItem)) {
+      clearEditItem();
+    }
     var W = Number(state.slide.width), H = Number(state.slide.height);
     if (rectToolActive() && state.roi && state.roi.w > 0 && state.roi.h > 0) {
       var dr = { x: state.roi.x, y: state.roi.y, w: state.roi.w, h: state.roi.h };
@@ -4289,9 +4345,10 @@
     }
   }
 
-  function saveCrop() {
+  function saveCrop(explicitItem) {
     if (saveCropBusy) return;
-    var target = getExportableRectTarget();
+    var itemArg = isExplicitAnnoItem(explicitItem) ? explicitItem : null;
+    var target = getExportableRectTarget(itemArg);
     if (!state.slide || !target) {
       syncSaveBtnState();
       return;
@@ -8416,7 +8473,15 @@
     }
     // 3) 其它（未选中对象 / 锁定 / 只读 / 空白）：不消费——拖动=平移切片；
     //    若松手时位移极小则按单击处理（选择 / 显示锁定态 / 取消选择）。
-    pendingAnnoSelect = { hit: hit, sx: e.clientX, sy: e.clientY, id: e.pointerId };
+    pendingAnnoSelect = {
+      hit: hit,
+      sx: e.clientX,
+      sy: e.clientY,
+      id: e.pointerId,
+      slideKey: activeSlideKey(),
+      slideId: state.slide ? (state.slide.id || null) : null,
+      slideObj: state.slide,
+    };
   }
 
   function routeObjectPointerMove(e) {
@@ -8440,8 +8505,10 @@
     if (pendingAnnoSelect && e.pointerId === pendingAnnoSelect.id) {
       var sel = pendingAnnoSelect;
       pendingAnnoSelect = null;
+      if (!state.slide || sel.slideKey !== activeSlideKey() || sel.slideObj !== state.slide) return;
       if (Math.hypot(e.clientX - sel.sx, e.clientY - sel.sy) > EDIT_CLICK_SLOP_PX) return;
       if (sel.hit) {
+        if (!itemBelongsToCurrentSlide(sel.hit)) return;
         if (sel.hit === editItem) {
           openAnnoToolbar();  // 再次单击已选中对象：保持选择，工具条已在
         } else {
@@ -8632,7 +8699,7 @@
         el.appendChild(annoToolbarButton("aot-save-img",
           saveCropBusy ? t("export.busy") : t("tb.save.img"),
           saveCropBusy ? t("export.busy") : t("tb.save.img.selected"),
-          function () { saveCrop(); }, saveCropBusy));
+          function () { saveCrop(it); }, saveCropBusy));
       }
       el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
         function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
@@ -8656,7 +8723,7 @@
       el.appendChild(annoToolbarButton("aot-save-img",
         saveCropBusy ? t("export.busy") : t("tb.save.img"),
         saveCropBusy ? t("export.busy") : t("tb.save.img.selected"),
-        function () { saveCrop(); }, saveCropBusy));
+        function () { saveCrop(it); }, saveCropBusy));
     }
     // 锁定/解锁移入 ⋯ 菜单（openAnnoToolbarMenu），工具条不再占位。
     el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
@@ -16455,7 +16522,7 @@
     els.rotateBtn.addEventListener("click", rotate);
     els.flipBtn.addEventListener("click", flip);
     els.resetBtn.addEventListener("click", reset);
-    els.saveBtn.addEventListener("click", saveCrop);
+    els.saveBtn.addEventListener("click", function () { saveCrop(); });
     els.saveAnnoBtn.addEventListener("click", saveAnno);
     els.mppSetBtn.addEventListener("click", setMpp);
     els.mppInput.addEventListener("keydown", function (e) { if (e.key === "Enter") setMpp(); });
@@ -17766,6 +17833,7 @@
       deleteAnnoItem: deleteAnnoItem,
       discardRectDraft: discardRectDraft,
       exitRoi: exitRoi,
+      enterNoSlideUiState: enterNoSlideUiState,
     };
   }
 

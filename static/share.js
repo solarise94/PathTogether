@@ -151,6 +151,7 @@
     mppX: null,
     roiMode: null,
     roiDraftActive: false, // 是否有活动矩形草稿（与 roiMode 解耦，支持非预设自定义框重开预览与导出）
+    roiPreviewSource: null, // 非空表示当前草稿由列表点击矩形触发的预览，携带来源项标识（区分于用户手动开启的草稿）
     rectPolicy: "preset_only", // 本次分享矩形策略（"preset_only" | "custom"）
     roi: { x: 0, y: 0, w: 0, h: 0, side: 0 },
     rotation: 0,
@@ -454,6 +455,7 @@
       if (!editItem && annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
     }
     syncExportBtnState();
+    updateCtxBar();
   }
 
   function renderChips() {
@@ -522,8 +524,9 @@
   // ---------- 打开切片 ----------
   // P2 合同 §5.8：ref = slide_id（操作键）；列表条目缺 slide_id 时是 legacy 名
   function openSlide(ref) {
-    // 切换切片前移除旧底图
+    // 切换切片前移除旧底图并作废未完成指针选择
     clearBaseThumb();
+    pendingAnnoSelect = null;
     var info = null;
     for (var i = 0; i < state.slides.length; i++) {
       if (shareSlideKey(state.slides[i]) === String(ref)) { info = state.slides[i]; break; }
@@ -555,6 +558,8 @@
     els.currentSlide.textContent = slideTitle;
     els.currentSlide.title = (info.original_filename || info.name || slideTitle) + (info.note ? " · " + info.note : "");
     updateMppSetterVisibility();
+    pendingAnnoSelect = null;
+    if (editDrag) cancelEditDragRestore();
     exitRoi();
     clearEditItem();
     // Wave 3（普通图片兼容）：无物理标尺切片禁用毫米预设入口（提示文案按
@@ -876,6 +881,7 @@
 
     state.roiMode = sizeMm;
     state.roiDraftActive = true;
+    state.roiPreviewSource = null;  // 用户手动开启/切换预设草稿，独立于列表预览
     state.roi.x = x;
     state.roi.y = y;
     state.roi.w = newW;
@@ -893,6 +899,7 @@
   function exitRoi() {
     state.roiMode = null;
     state.roiDraftActive = false;
+    state.roiPreviewSource = null;
     state.roiGeometryLocked = false;  // §6.3：草稿锁只对当前草稿有效
     closeAnnoToolbar();
     if (roiBox && viewer && viewer.currentOverlays) {
@@ -1032,13 +1039,15 @@
     if (rectModeActive() && roiW() > 0 && roiH() > 0) openAnnoToolbar();
   }
 
-  // 用指定的图像坐标重建 ROI 草稿框（支持 (x, y, w, h, presetMm) 及旧 4 参 (x, y, side, presetMm)）
+  // 用指定的图像坐标重建 ROI 草稿框（支持 (x, y, w, h, presetMm[, previewSource]) 及旧 4 参 (x, y, side, presetMm)）
   // presetMm 为匹配到的允许预设档位（6 | 6.5）或 null（非预设自定义像素/矩形草稿态）。
-  function rebuildRoi(x, y, w, h, sizeMm) {
+  // previewSource 非空表示该草稿来自列表点击预览（切非矩形或删来源矩形时自动退出，不误伤用户手动草稿）。
+  function rebuildRoi(x, y, w, h, sizeMm, previewSource) {
     if (!state.slide) return;
     if (arguments.length === 4) {
       sizeMm = h;
       h = w;
+      previewSource = null;
     }
     var rw = Math.round(w), rh = Math.round(h);
     if (!(rw > 0) || !(rh > 0)) return;
@@ -1047,6 +1056,7 @@
       ? Number(sizeMm) : null;
     state.roiMode = presetMm;
     state.roiDraftActive = true;
+    state.roiPreviewSource = previewSource ? makePreviewSourceKey(previewSource) : null;
     state.roi.x = Math.round(x);
     state.roi.y = Math.round(y);
     state.roi.w = rw;
@@ -1145,7 +1155,9 @@
     roiBox.removeEventListener("pointermove", onRoiPointerMove);
     roiBox.removeEventListener("pointerup", onRoiPointerUp);
     roiBox.removeEventListener("pointercancel", onRoiPointerCancel);
+    var moved = state.roi.x !== dragInfo.startRoiX || state.roi.y !== dragInfo.startRoiY;
     dragInfo = null;
+    if (moved) state.roiPreviewSource = null;
     updateRoiOverlay();
     viewer.setMouseNavEnabled(true);
   }
@@ -1248,6 +1260,78 @@
   // ---------- 导出图片（裁剪） ----------
   var exportCropBusy = false;
 
+  function shareCurrentSlideKey() {
+    return state.slide ? String(state.slide.id || state.slide.name || "") : "";
+  }
+
+  function isExplicitAnnoItem(arg) {
+    if (!arg || typeof arg !== "object") return false;
+    if (typeof arg.preventDefault === "function" || "currentTarget" in arg) return false;
+    return true;
+  }
+
+  function shareItemBelongsToCurrentSlide(it) {
+    if (!it || !state.slide) return false;
+    var curId = state.slide.id ? String(state.slide.id) : "";
+    var curName = state.slide.name ? String(state.slide.name) : "";
+    var hasSlideTag = !!(it.slide_id || it.slide);
+    if (it.slide_id && curId && String(it.slide_id) !== curId) return false;
+    if (it.slide && curName && String(it.slide) !== curName) return false;
+    if (currentRois.indexOf(it) >= 0) return true;
+    if (hasSlideTag) {
+      if (it.slide_id && curId) return String(it.slide_id) === curId;
+      if (it.slide && curName) return String(it.slide) === curName;
+      return false;
+    }
+    return false;
+  }
+
+  function makePreviewSourceKey(r) {
+    if (!r || typeof r !== "object") return null;
+    return {
+      annotation_id: (r.annotation_id != null && r.annotation_id !== "") ? String(r.annotation_id) : null,
+      index: r.index != null ? Number(r.index) : null,
+      token: r.token != null ? String(r.token) : null,
+      source: r.source || null,
+    };
+  }
+
+  function matchesPreviewSource(src, item) {
+    if (!src || !item) return false;
+    if (src.annotation_id && item.annotation_id) {
+      return String(src.annotation_id) === String(item.annotation_id);
+    }
+    if (src.annotation_id || item.annotation_id) {
+      if (src.index != null && item.index != null && Number(src.index) === Number(item.index)) {
+        if (src.token == null || item.token == null || String(src.token) === String(item.token)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (src.index != null && item.index != null && Number(src.index) === Number(item.index)) {
+      if (src.token != null && item.token != null) {
+        return String(src.token) === String(item.token);
+      }
+      return !src.source || !item.source || src.source === item.source;
+    }
+    return false;
+  }
+
+  // 若当前处于列表点击生成的预览草稿，且来源矩形已从当前切片标注中被删除或替换，自动退出该预览草稿
+  function syncListPreviewDraftWithCurrentRois() {
+    if (!state.roiPreviewSource || !hasActiveRoiDraft()) return;
+    var stillPresent = false;
+    for (var i = 0; i < currentRois.length; i++) {
+      var it = currentRois[i];
+      if ((it.type || "rect") === "rect" && matchesPreviewSource(state.roiPreviewSource, it)) {
+        stillPresent = true;
+        break;
+      }
+    }
+    if (!stillPresent) exitRoi();
+  }
+
   function intersectRectWithSlide(r, W, H) {
     if (!r || !(W > 0) || !(H > 0)) return null;
     var x0 = Math.max(0, Math.round(r.x));
@@ -1260,6 +1344,7 @@
 
   function isExportableShareRectItem(it) {
     if (!it || !state.slide) return false;
+    if (!shareItemBelongsToCurrentSlide(it)) return false;
     if ((it.type || "rect") !== "rect") return false;
     var x = Number(it.x), y = Number(it.y);
     var w = rectItemW(it), h = rectItemH(it);
@@ -1271,8 +1356,29 @@
     return true;
   }
 
-  function getExportableShareRectTarget() {
+  function getExportableShareRectTarget(explicitItem) {
     if (!state.slide) return null;
+    if (isExplicitAnnoItem(explicitItem)) {
+      if (isExportableShareRectItem(explicitItem)) {
+        return {
+          source: "selected",
+          rect: {
+            x: Number(explicitItem.x),
+            y: Number(explicitItem.y),
+            w: rectItemW(explicitItem),
+            h: rectItemH(explicitItem),
+          },
+          presetMm: matchSharePresetSizeMm(explicitItem),
+        };
+      }
+      if (explicitItem === editItem && !shareItemBelongsToCurrentSlide(explicitItem)) {
+        clearEditItem();
+      }
+      return null;
+    }
+    if (editItem && !shareItemBelongsToCurrentSlide(editItem)) {
+      clearEditItem();
+    }
     var W = Number(state.slide.width), H = Number(state.slide.height);
     if (hasActiveRoiDraft()) {
       var dr = { x: state.roi.x, y: state.roi.y, w: roiW(), h: roiH() };
@@ -1310,9 +1416,10 @@
     }
   }
 
-  function exportCrop() {
+  function exportCrop(explicitItem) {
     if (exportCropBusy) return;
-    var target = getExportableShareRectTarget();
+    var itemArg = isExplicitAnnoItem(explicitItem) ? explicitItem : null;
+    var target = getExportableShareRectTarget(itemArg);
     if (!state.slide || !target) {
       syncExportBtnState();
       return;
@@ -2220,9 +2327,13 @@
               editItem = null;
               state.editing = false;
               state.polygonVertexEdit = null;
+              if (state.roiPreviewSource && matchesPreviewSource(state.roiPreviewSource, it)) {
+                exitRoi();
+              }
               closeAnnoToolbar();
               closeEditCard();
               syncExportBtnState();
+              updateCtxBar();
               refreshRoisOnce();
             } else {
               var serverRev = (j.current && j.current.revision != null)
@@ -2245,9 +2356,13 @@
         editItem = null;
         state.editing = false;
         state.polygonVertexEdit = null;
+        if (state.roiPreviewSource && matchesPreviewSource(state.roiPreviewSource, it)) {
+          exitRoi();
+        }
         closeAnnoToolbar();
         closeEditCard();
         syncExportBtnState();
+        updateCtxBar();
         refreshRoisOnce();
       })
       .catch(function (e) { toast(t("save.fail2", { e: e.message }), "error"); });
@@ -2258,9 +2373,13 @@
     // 从服务端重新拉取以恢复（最稳妥）
     editItem = null;
     state.editing = false;
+    if (it && state.roiPreviewSource && matchesPreviewSource(state.roiPreviewSource, it)) {
+      exitRoi();
+    }
     closeAnnoToolbar();
     closeEditCard();
     syncExportBtnState();
+    updateCtxBar();
     loadCurrentRois();
   }
 
@@ -2325,7 +2444,15 @@
       return;
     }
     // 3) 其它：不消费——拖动=平移切片；单击=选择/锁定态/取消选择
-    pendingAnnoSelect = { hit: hit, sx: e.clientX, sy: e.clientY, id: e.pointerId };
+    pendingAnnoSelect = {
+      hit: hit,
+      sx: e.clientX,
+      sy: e.clientY,
+      id: e.pointerId,
+      slideKey: shareCurrentSlideKey(),
+      slideId: state.slide ? (state.slide.id || null) : null,
+      slideObj: state.slide,
+    };
   }
 
   function routeObjectPointerMove(e) {
@@ -2349,8 +2476,10 @@
     if (pendingAnnoSelect && e.pointerId === pendingAnnoSelect.id) {
       var sel = pendingAnnoSelect;
       pendingAnnoSelect = null;
+      if (!state.slide || sel.slideKey !== shareCurrentSlideKey() || sel.slideObj !== state.slide) return;
       if (Math.hypot(e.clientX - sel.sx, e.clientY - sel.sy) > SHARE_EDIT_CLICK_SLOP_PX) return;
       if (sel.hit) {
+        if (!shareItemBelongsToCurrentSlide(sel.hit)) return;
         if (sel.hit !== editItem) selectEditItem(sel.hit);
         else openAnnoToolbar();
       } else {
@@ -2528,7 +2657,7 @@
         el.appendChild(annoToolbarButton("aot-save-img",
           exportCropBusy ? t("export.busy") : t("share.export"),
           exportCropBusy ? t("export.busy") : t("share.export.selected"),
-          function () { exportCrop(); }, exportCropBusy));
+          function () { exportCrop(it); }, exportCropBusy));
       }
       el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
         function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
@@ -2545,7 +2674,7 @@
       el.appendChild(annoToolbarButton("aot-save-img",
         exportCropBusy ? t("export.busy") : t("share.export"),
         exportCropBusy ? t("export.busy") : t("share.export.selected"),
-        function () { exportCrop(); }, exportCropBusy));
+        function () { exportCrop(it); }, exportCropBusy));
     }
     el.appendChild(annoToolbarButton(
       "aot-lock" + (locked ? " on" : ""),
@@ -3170,7 +3299,19 @@
   }
 
   function loadCurrentRois() {
-    if (!state.slide) { currentRois = []; editItem = null; state.focusAnno = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); redrawAnnoCanvas(); syncExportBtnState(); return; }
+    if (!state.slide) {
+      currentRois = [];
+      editItem = null;
+      state.focusAnno = null;
+      state.editing = false;
+      if (state.roiPreviewSource) exitRoi();
+      closeAnnoToolbar();
+      closeEditCard();
+      redrawAnnoCanvas();
+      syncExportBtnState();
+      updateCtxBar();
+      return;
+    }
     fetch(API + "/api/rois")
       .then(function (r) { return r.json(); })
       .then(function (rois) {
@@ -3178,10 +3319,23 @@
         // 若 editItem 已不在新列表，清除选中
         if (editItem && currentRois.indexOf(editItem) < 0) { editItem = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); }
         if (state.focusAnno && currentRois.indexOf(state.focusAnno) < 0) { state.focusAnno = null; }
+        syncListPreviewDraftWithCurrentRois();
         redrawAnnoCanvas();
         syncExportBtnState();
+        updateCtxBar();
       })
-      .catch(function () { currentRois = []; editItem = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); state.focusAnno = null; redrawAnnoCanvas(); syncExportBtnState(); });
+      .catch(function () {
+        currentRois = [];
+        editItem = null;
+        state.editing = false;
+        if (state.roiPreviewSource) exitRoi();
+        closeAnnoToolbar();
+        closeEditCard();
+        state.focusAnno = null;
+        redrawAnnoCanvas();
+        syncExportBtnState();
+        updateCtxBar();
+      });
   }
 
   // ---------- 选区面板 ----------
@@ -3219,8 +3373,10 @@
         // 若 editItem 已不在新列表，清除选中
         if (editItem && currentRois.indexOf(editItem) < 0) { editItem = null; state.editing = false; closeAnnoToolbar(); closeEditCard(); }
         if (state.focusAnno && currentRois.indexOf(state.focusAnno) < 0) { state.focusAnno = null; }
+        syncListPreviewDraftWithCurrentRois();
         redrawAnnoCanvas();
         syncExportBtnState();
+        updateCtxBar();
       })
       .catch(function (e) { toast(e.message, "error"); });
   }
@@ -3358,21 +3514,31 @@
         // ---- 乐观更新（同步执行，立即反馈）----
         // 从 currentRois 移除该项（仅本人 source==="me" 的可删）。
         // 有 annotation_id 按 id 匹配（index 会漂移）；旧数据按 index+me。
+        var previewDeleted = !!(state.roiPreviewSource && (
+          (item && matchesPreviewSource(state.roiPreviewSource, item)) ||
+          (!item && index != null && state.roiPreviewSource.index === Number(index) &&
+            (!state.roiPreviewSource.source || state.roiPreviewSource.source === "me"))
+        ));
         for (var i = currentRois.length - 1; i >= 0; i--) {
           var it = currentRois[i];
           var hit = aid
             ? (it.annotation_id === aid)
             : (it.index === index && it.source === "me");
           if (hit) {
+            if (state.roiPreviewSource && matchesPreviewSource(state.roiPreviewSource, it)) {
+              previewDeleted = true;
+            }
             if (editItem === it) { editItem = null; state.editing = false; }
             if (state.focusAnno === it) { state.focusAnno = null; }
             currentRois.splice(i, 1);
           }
         }
+        if (previewDeleted) exitRoi();
         closeAnnoToolbar();
         closeEditCard();
         redrawAnnoCanvas();
         syncExportBtnState();
+        updateCtxBar();
         toast(t("share.del.done"), "success");
         // ---- 后台异步同步真实状态（一次拉取，面板与画布同时刷新）----
         refreshRoisOnce();
@@ -3393,7 +3559,10 @@
       var match = null;
       for (var i = 0; i < currentRois.length; i++) {
         var it = currentRois[i];
-        if (it.index === r.index && it.token === r.token) { match = it; break; }
+        var same = r.annotation_id
+          ? (String(it.annotation_id || "") === String(r.annotation_id))
+          : (it.index === r.index && it.token === r.token);
+        if (same) { match = it; break; }
       }
       editItem = match || null;
       state.editing = false;
@@ -3402,6 +3571,7 @@
       openAnnoToolbar();
       redrawAnnoCanvas();
       syncExportBtnState();
+      updateCtxBar();
     };
     if (needSwitch) {
       // 一次性监听 open 完成后定位
@@ -3463,14 +3633,19 @@
     }
     side = Math.max(side, 1);
     var pad = side * 0.2;
-    // 任意有效矩形（含 size_mm=0 的自定义像素方框、非正方形矩形及各向异性预设）点击列表跳转均恢复精确 x/y/w/h 草稿以支持预览与导出；
+    // 任意有效矩形（含 size_mm=0 的自定义像素方框、非正方形矩形及各向异性预设）点击列表跳转均恢复精确 x/y/w/h 预览草稿以支持预览与导出；
     // 预设档位识别与草稿恢复解耦：匹配允许预设时同步高亮对应 6/6.5mm 按钮，不匹配时进入非预设草稿态（不报错、不强改宽高）。
+    // 若切向非矩形项（如箭头/手绘/多边形），自动退出此前由列表触发的预览草稿（不影响用户手动开启的独立草稿）。
     if (typ === "rect") {
       var rw = rectItemW(r), rh = rectItemH(r);
       if (rw > 0 && rh > 0) {
         var presetMm = matchSharePresetSizeMm(r);
-        rebuildRoi(r.x, r.y, rw, rh, presetMm);
+        rebuildRoi(r.x, r.y, rw, rh, presetMm, r);
+      } else if (state.roiPreviewSource) {
+        exitRoi();
       }
+    } else if (state.roiPreviewSource) {
+      exitRoi();
     }
     try {
       var rect = viewer.viewport.imageToViewportRectangle(
@@ -3511,8 +3686,9 @@
     els.roi65.addEventListener("click", function () { toggleRoi(6.5); });
 
     els.saveRoiBtn.addEventListener("click", saveRoi);
-    els.exportBtn.addEventListener("click", exportCrop);
+    els.exportBtn.addEventListener("click", function () { exportCrop(); });
     syncExportBtnState();
+    updateCtxBar();
     els.mppSetBtn.addEventListener("click", setMpp);
     els.mppInput.addEventListener("keydown", function (e) {
       if (e.key === "Enter") setMpp();
@@ -3644,6 +3820,8 @@
     getExportableShareRectTarget: getExportableShareRectTarget,
     selectEditItem: selectEditItem,
     clearEditItem: clearEditItem,
+    jumpToRoi: jumpToRoi,
+    openSlide: openSlide,
     rebuildRoi: rebuildRoi,
     exitRoi: exitRoi,
     buildEditGeom: buildEditGeom,

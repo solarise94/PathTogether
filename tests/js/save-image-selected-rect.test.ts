@@ -360,6 +360,7 @@ async function flush(n = 16) {
 interface MainBootOpts {
 	initialItems?: Array<Record<string, unknown>>;
 	deferCrop?: boolean;
+	deferSlide2Info?: boolean;
 }
 
 async function bootMainApp(opts: MainBootOpts = {}) {
@@ -370,6 +371,7 @@ async function bootMainApp(opts: MainBootOpts = {}) {
 	const postBodies: Array<Record<string, unknown>> = [];
 	const serverItems: Array<Record<string, unknown>> = (opts.initialItems || []).map((x) => ({ ...x }));
 	let resolveDeferredCrop: (() => void) | null = null;
+	let resolveDeferredSlide2Info: (() => void) | null = null;
 
 	const fetchImpl = vi.fn((url: string, init?: RequestInit) => {
 		const u = String(url);
@@ -429,13 +431,19 @@ async function bootMainApp(opts: MainBootOpts = {}) {
 			});
 		}
 		if (u.includes(`/api/slides/${SLIDE_2_ID}/info`) || u.includes(`/api/slide/${SLIDE_2}/info`)) {
-			return Promise.resolve({
+			const makeSlide2Resp = () => ({
 				ok: true, status: 200, clone() { return this; },
 				json: () => Promise.resolve({
 					name: SLIDE_2, slide_id: SLIDE_2_ID, display_name: "", original_filename: SLIDE_2,
 					width: 800, height: 800, mpp_x: SLIDE_MPP, mpp_y: SLIDE_MPP, mpp_source: "native",
 				}),
 			});
+			if (opts.deferSlide2Info) {
+				return new Promise((resolve) => {
+					resolveDeferredSlide2Info = () => resolve(makeSlide2Resp());
+				});
+			}
+			return Promise.resolve(makeSlide2Resp());
 		}
 		if (u.includes(`/api/slides/${SLIDE_ID}/info`) ||
 			u.includes(`/api/slide/${SLIDE}/info`) ||
@@ -539,14 +547,15 @@ async function bootMainApp(opts: MainBootOpts = {}) {
 			roi: { x: number; y: number; w: number; h: number };
 		};
 		syncSaveBtnState: () => void;
-		getExportableRectTarget: () => { source: string; rect: { x: number; y: number; w: number; h: number } } | null;
-		saveCrop: () => Promise<void> | undefined;
+		getExportableRectTarget: (explicitItem?: Record<string, unknown>) => { source: string; rect: { x: number; y: number; w: number; h: number } } | null;
+		saveCrop: (explicitItem?: Record<string, unknown>) => Promise<void> | undefined;
 		selectEditItem: (it: Record<string, unknown>) => void;
 		clearEditItem: () => void;
 		jumpToAnno: (it: Record<string, unknown>) => Record<string, unknown> | null;
 		deleteAnnoItem: (it: Record<string, unknown>) => void;
 		discardRectDraft: () => boolean;
 		exitRoi: () => void;
+		enterNoSlideUiState: () => void;
 	};
 
 	hooks.openSlide(SLIDE_ID);
@@ -580,6 +589,7 @@ async function bootMainApp(opts: MainBootOpts = {}) {
 		serverItems,
 		findAnnoToolbar,
 		releaseCrop: () => { if (resolveDeferredCrop) resolveDeferredCrop(); },
+		releaseSlide2Info: () => { if (resolveDeferredSlide2Info) resolveDeferredSlide2Info(); },
 	};
 }
 
@@ -596,8 +606,9 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 	const savedRois = (opts.savedRois || []).map((x) => ({ ...x }));
 	let resolveDeferredCrop: (() => void) | null = null;
 
-	const fetchImpl = vi.fn((url: string) => {
+	const fetchImpl = vi.fn((url: string, init?: RequestInit) => {
 		const u = String(url);
+		const method = (init?.method || "GET").toUpperCase();
 		if (u.endsWith("/api/slides")) {
 			return Promise.resolve({
 				ok: true, status: 200,
@@ -621,10 +632,24 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 				json: () => Promise.resolve({ roi_sizes: [6, 6.5], rect_policy: "custom" }),
 			});
 		}
+		if (u.includes("/api/roi/id/") && method === "DELETE") {
+			const aid = decodeURIComponent(u.split("/api/roi/id/")[1]!.split("?")[0]!);
+			for (let i = savedRois.length - 1; i >= 0; i--) {
+				if (String(savedRois[i]!.annotation_id || "") === aid) savedRois.splice(i, 1);
+			}
+			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+		}
+		if (u.includes("/api/roi/") && method === "DELETE") {
+			const idx = Number(u.split("/api/roi/")[1]!.split("?")[0]!);
+			for (let i = savedRois.length - 1; i >= 0; i--) {
+				if (Number(savedRois[i]!.index) === idx && savedRois[i]!.source === "me") savedRois.splice(i, 1);
+			}
+			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+		}
 		if (u.endsWith("/api/rois")) {
 			return Promise.resolve({
 				ok: true, status: 200,
-				json: () => Promise.resolve(savedRois),
+				json: () => Promise.resolve(savedRois.map((x) => ({ ...x }))),
 			});
 		}
 		if (u.includes("/crop")) {
@@ -684,12 +709,20 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 	await flush(24);
 
 	const share = w.HP_SHARE as {
-		state: { roiMode: number | null; roi: { x: number; y: number; w: number; h: number } };
-		exportCrop: () => Promise<void> | undefined;
+		state: {
+			roiMode: number | null;
+			roiDraftActive: boolean;
+			roiPreviewSource: Record<string, unknown> | null;
+			roi: { x: number; y: number; w: number; h: number };
+		};
+		exportCrop: (explicitItem?: Record<string, unknown>) => Promise<void> | undefined;
 		syncExportBtnState: () => void;
-		getExportableShareRectTarget: () => { source: string; rect: { x: number; y: number; w: number; h: number } } | null;
+		getExportableShareRectTarget: (explicitItem?: Record<string, unknown>) => { source: string; rect: { x: number; y: number; w: number; h: number } } | null;
 		selectEditItem: (it: Record<string, unknown>) => void;
 		clearEditItem: () => void;
+		jumpToRoi: (r: Record<string, unknown>) => void;
+		deleteRoi: (target: Record<string, unknown> | number) => void;
+		toggleRoi: (sizeMm: number) => void;
 		exitRoi: () => void;
 	};
 
@@ -1078,5 +1111,292 @@ describe("7. 模板默认提示、缓存版本号与双语词典一致性", () =
 			expect(i18n.DICT.en[k]).toBeTruthy();
 		}
 		expect(Object.keys(i18n.DICT.zh).sort()).toEqual(Object.keys(i18n.DICT.en).sort());
+	});
+});
+
+describe("8. P1 复核闭环：主工作台换片 / 清屏作废旧指针选择并校验导出目标归属当前切片", () => {
+	it("8a. 在旧片矩形上按下指针，切到新片后再松手：不恢复旧片选中，不把旧坐标发往新切片 /crop", async () => {
+		const oldRect = {
+			annotation_id: "anno-old-slide-rect",
+			token: "admin",
+			index: 0,
+			ts: 1700000901,
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 80,
+			y: 100,
+			w: 200,
+			h: 190,
+			label: "旧片矩形",
+			can_edit: true,
+			revision: 1,
+		};
+		const h = await bootMainApp({ initialItems: [oldRect], deferSlide2Info: true });
+		const saveBtn = h.doc.getElementById("save-btn");
+		const viewerEl = h.doc.getElementById("viewer");
+
+		// 发起切换到新切片（/info 在途），在旧片矩形内部按下指针
+		h.hooks.openSlide(SLIDE_2_ID);
+		viewerEl.dispatch("pointerdown", { button: 0, pointerId: 11, clientX: 150, clientY: 160 });
+
+		// 新切片 /info 抵达，切换完成，再松手
+		h.releaseSlide2Info();
+		await flush(24);
+		expect(h.hooks.viewerState.slide.id).toBe(SLIDE_2_ID);
+
+		viewerEl.dispatch("pointerup", { button: 0, pointerId: 11, clientX: 150, clientY: 160 });
+		await flush(8);
+
+		// 旧片矩形不得被恢复选中，顶栏保持置灰，saveCrop 拒绝发出跨片裁剪请求
+		expect(saveBtn.disabled).toBe(true);
+		expect(h.hooks.getExportableRectTarget()).toBeNull();
+		await h.hooks.saveCrop();
+		expect(h.cropUrls).toHaveLength(0);
+
+		// 即便外部强行把旧片矩形塞入 editItem，getExportableRectTarget / saveCrop 也校验归属并清理陈旧选中态
+		h.hooks.selectEditItem(oldRect);
+		expect(h.hooks.getExportableRectTarget()).toBeNull();
+		expect(saveBtn.disabled).toBe(true);
+		await h.hooks.saveCrop();
+		await h.hooks.saveCrop(oldRect);
+		expect(h.cropUrls).toHaveLength(0);
+	});
+
+	it("8b. 按下指针后触发清屏 enterNoSlideUiState 再松手：旧 pendingAnnoSelect 已作废", async () => {
+		const rect1 = {
+			annotation_id: "anno-close-slide-rect",
+			token: "admin",
+			index: 0,
+			ts: 1700000902,
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 80,
+			y: 100,
+			w: 200,
+			h: 190,
+			label: "旧片矩形2",
+			can_edit: true,
+			revision: 1,
+		};
+		const h = await bootMainApp({ initialItems: [rect1] });
+		const saveBtn = h.doc.getElementById("save-btn");
+		const viewerEl = h.doc.getElementById("viewer");
+
+		viewerEl.dispatch("pointerdown", { button: 0, pointerId: 12, clientX: 150, clientY: 160 });
+		h.hooks.enterNoSlideUiState();
+		viewerEl.dispatch("pointerup", { button: 0, pointerId: 12, clientX: 150, clientY: 160 });
+		await flush(8);
+
+		expect(h.hooks.viewerState.slide).toBeNull();
+		expect(saveBtn.disabled).toBe(true);
+		expect(h.hooks.getExportableRectTarget()).toBeNull();
+		await h.hooks.saveCrop();
+		expect(h.cropUrls).toHaveLength(0);
+	});
+});
+
+describe("9. P1 复核闭环：浮条「导出图片 / 保存图片」始终导出附着矩形，不被活动草稿劫持", () => {
+	it("9a. 分享页选中已有矩形后再启用 6mm 草稿：点击浮条导出按钮精确裁剪该已有矩形，顶栏按钮仍导出草稿", async () => {
+		const savedRect = {
+			index: 0,
+			annotation_id: "share-rect-attached",
+			token: "tok_saveimg",
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 80,
+			y: 100,
+			w: 200,
+			h: 190,
+			size_mm: 0,
+			label: "已有矩形",
+			source: "me",
+			ts: 1700000910,
+		};
+		const h = await bootShareApp({ savedRois: [savedRect] });
+		const exportBtn = h.doc.getElementById("export-btn");
+
+		// 1) 画布点中已有矩形
+		h.share.selectEditItem(savedRect);
+		// 2) 再启用 6mm 草稿（600x600 px）
+		h.share.toggleRoi(6);
+		expect(h.share.state.roiMode).toBe(6);
+		expect(h.share.state.roi.w).toBe(600);
+		expect(h.share.state.roi.h).toBe(600);
+
+		// 3) 点击已有矩形旁浮条里的「导出图片」→ 必须裁已有矩形 (80, 100, 200, 190)，而非 6mm 草稿
+		const bar = h.findAnnoToolbar()!;
+		const quickExportBtn = bar.children.find((b) => b.classList.contains("aot-save-img"))!;
+		expect(quickExportBtn).toBeTruthy();
+		quickExportBtn.dispatch("click");
+		await flush(12);
+		expect(h.cropUrls).toHaveLength(1);
+		expect(h.cropUrls[0]).toContain("x=80&y=100&w=200&h=190");
+
+		// 4) 顶栏 #export-btn 无显式入参，仍按规则优先导出当前活动 6mm 草稿
+		exportBtn.dispatch("click");
+		await flush(12);
+		expect(h.cropUrls).toHaveLength(2);
+		expect(h.cropUrls[1]).toContain("w=600&h=600");
+	});
+
+	it("9b. 主工作台对称保护：已有矩形浮条按钮与 saveCrop(explicitItem) 均导出显式矩形，不被活动草稿劫持", async () => {
+		const savedRect = {
+			annotation_id: "main-rect-attached",
+			token: "admin",
+			index: 0,
+			ts: 1700000911,
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 80,
+			y: 100,
+			w: 200,
+			h: 190,
+			label: "工作台已有矩形",
+			can_edit: true,
+			revision: 1,
+		};
+		const h = await bootMainApp({ initialItems: [savedRect] });
+		const saveBtn = h.doc.getElementById("save-btn");
+
+		// 选中已有矩形，抓取其浮条按钮引用
+		h.hooks.selectEditItem(savedRect);
+		const bar = h.findAnnoToolbar()!;
+		const quickSaveBtn = bar.children.find((b) => b.classList.contains("aot-save-img"))!;
+		expect(quickSaveBtn).toBeTruthy();
+
+		// 同时开启一个活动矩形草稿（200x200 px）
+		h.doc.getElementById("roi-rect-btn").dispatch("click");
+		h.doc.getElementById("roi-w-input").value = "2";
+		h.doc.getElementById("roi-h-input").value = "2";
+		h.doc.getElementById("roi-w-input").dispatch("change");
+		expect(h.hooks.getExportableRectTarget()?.source).toBe("draft");
+
+		// 点击已有矩形浮条快捷钮（或显式调用 saveCrop(savedRect)）→ 裁的是 savedRect，不是草稿
+		quickSaveBtn.dispatch("click");
+		await flush(12);
+		expect(h.cropUrls).toHaveLength(1);
+		expect(h.cropUrls[0]).toContain("x=80&y=100&w=200&h=190");
+
+		// 顶栏 #save-btn 仍优先导出活动草稿
+		saveBtn.dispatch("click");
+		await flush(12);
+		expect(h.cropUrls).toHaveLength(2);
+		expect(h.cropUrls[1]).toContain("w=200&h=200");
+		expect(h.cropUrls[1]).not.toContain("x=80&y=100&w=200&h=190");
+	});
+});
+
+describe("10. P2 复核闭环：分享页列表预览草稿生命周期与手机底栏 .ctx-on 同步", () => {
+	it("10a. 列表点矩形后再点箭头，或删除该矩形：预览草稿自动退出且不残留；用户主动开启的独立草稿不受影响", async () => {
+		const rectItem = {
+			index: 0,
+			annotation_id: "share-list-rect-1",
+			token: "tok_saveimg",
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 100,
+			y: 120,
+			w: 220,
+			h: 180,
+			size_mm: 0,
+			label: "列表矩形",
+			source: "me",
+			ts: 1700000920,
+		};
+		const arrowItem = {
+			index: 1,
+			annotation_id: "share-list-arrow-1",
+			token: "tok_saveimg",
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "arrow",
+			x1: 50,
+			y1: 50,
+			x2: 180,
+			y2: 140,
+			label: "列表箭头",
+			source: "me",
+			ts: 1700000921,
+		};
+		const h = await bootShareApp({ savedRois: [rectItem, arrowItem] });
+		const exportBtn = h.doc.getElementById("export-btn");
+
+		// 路径 1：列表先点矩形（触发预览草稿）→ 再点列表箭头 → 预览草稿自动退出，不可导出且底栏隐藏
+		h.share.jumpToRoi(rectItem);
+		expect(h.share.state.roiDraftActive).toBe(true);
+		expect(h.share.state.roiPreviewSource).toBeTruthy();
+		expect(exportBtn.disabled).toBe(false);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(true);
+
+		h.share.jumpToRoi(arrowItem);
+		expect(h.share.state.roiDraftActive).toBe(false);
+		expect(h.share.state.roiPreviewSource).toBeNull();
+		expect(exportBtn.disabled).toBe(true);
+		expect(h.share.getExportableShareRectTarget()).toBeNull();
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
+
+		// 路径 2：用户手动开启 6mm 独立草稿 → 点列表箭头 → 不影响用户主动开启的独立草稿
+		h.share.toggleRoi(6);
+		expect(h.share.state.roiMode).toBe(6);
+		expect(h.share.state.roiPreviewSource).toBeNull();
+		h.share.jumpToRoi(arrowItem);
+		expect(h.share.state.roiMode).toBe(6);
+		expect(h.share.state.roiDraftActive).toBe(true);
+		expect(exportBtn.disabled).toBe(false);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(true);
+		h.share.exitRoi();
+
+		// 路径 3：列表再点矩形（生成预览草稿）→ 删除该矩形 → 预览草稿自动退出，顶栏置灰且手机底栏同步隐藏
+		h.share.jumpToRoi(rectItem);
+		expect(h.share.state.roiDraftActive).toBe(true);
+		expect(exportBtn.disabled).toBe(false);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(true);
+
+		h.share.deleteRoi(rectItem);
+		await flush(20);
+		expect(h.share.state.roiDraftActive).toBe(false);
+		expect(h.share.state.roiPreviewSource).toBeNull();
+		expect(exportBtn.disabled).toBe(true);
+		expect(h.share.getExportableShareRectTarget()).toBeNull();
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
+	});
+
+	it("10b. 画布直接选中矩形后删除该矩形：顶栏 #export-btn 置灰且手机底部操作条（body.ctx-on）同步隐藏", async () => {
+		const rectItem = {
+			index: 0,
+			annotation_id: "share-canvas-rect-del",
+			token: "tok_saveimg",
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 90,
+			y: 90,
+			w: 200,
+			h: 160,
+			size_mm: 0,
+			label: "画布选中待删矩形",
+			source: "me",
+			ts: 1700000930,
+		};
+		const h = await bootShareApp({ savedRois: [rectItem] });
+		const exportBtn = h.doc.getElementById("export-btn");
+
+		// 画布直接选中（不经 rebuildRoi）→ 顶栏点亮且手机底栏显示
+		h.share.selectEditItem(rectItem);
+		expect(h.share.state.roiDraftActive).toBe(false);
+		expect(exportBtn.disabled).toBe(false);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(true);
+
+		// 删除该矩形 → 顶栏立即置灰，同时手机底部操作条同步隐藏
+		h.share.deleteRoi(rectItem);
+		await flush(20);
+		expect(exportBtn.disabled).toBe(true);
+		expect(h.share.getExportableShareRectTarget()).toBeNull();
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
 	});
 });

@@ -522,21 +522,41 @@
   }
 
   // ---------- 打开切片 ----------
+  // 换片代次与未完成列表跳转清理句柄：防止「A 列表点 B 矩形 → B 未打开时切回 A」
+  // 时旧 open 回调/定时器在 A 打开后误把 B 的矩形重建为草稿并导出跨片坐标。
+  var slideSwitchSeq = 0;
+  var pendingJumpCleanup = null;
+
+  function cancelPendingJump() {
+    if (pendingJumpCleanup) {
+      var fn = pendingJumpCleanup;
+      pendingJumpCleanup = null;
+      try { fn(); } catch (e) {}
+    }
+  }
+
   // P2 合同 §5.8：ref = slide_id（操作键）；列表条目缺 slide_id 时是 legacy 名
-  function openSlide(ref) {
-    // 切换切片前移除旧底图并作废未完成指针选择
+  function openSlide(ref, opts) {
+    // 切换切片前移除旧底图并作废未完成指针选择；非跨片跳转发起的换片同时作废在途列表跳转
     clearBaseThumb();
     pendingAnnoSelect = null;
+    if (!(opts && opts.preservePendingJump)) cancelPendingJump();
     var info = null;
     for (var i = 0; i < state.slides.length; i++) {
       if (shareSlideKey(state.slides[i]) === String(ref)) { info = state.slides[i]; break; }
     }
-    if (!info) { toast(t("share.not.in.share"), "error"); return; }
+    if (!info) {
+      cancelPendingJump();
+      toast(t("share.not.in.share"), "error");
+      return;
+    }
     if (info.error || !info.width) {
+      cancelPendingJump();
       toast(t("share.read.fail", { e: (info.error || t("share.unknown.error")) }), "error");
       return;
     }
 
+    slideSwitchSeq++;
     state.slide = {
       id: info.slide_id || null,   // P2：slide_id 操作键（列表缺 id 时为 null → 按名回落）
       name: info.name,
@@ -1051,6 +1071,8 @@
     }
     var rw = Math.round(w), rh = Math.round(h);
     if (!(rw > 0) || !(rh > 0)) return;
+    // 列表预览草稿必须属于当前已打开切片，避免跨片竞态把异片矩形建成当前切片草稿
+    if (previewSource && !roiMatchesCurrentSlide(previewSource)) return;
     if (state.drawMode) exitDrawMode();
     var presetMm = (sizeMm != null && isFinite(Number(sizeMm)) && Number(sizeMm) > 0)
       ? Number(sizeMm) : null;
@@ -1293,7 +1315,23 @@
       index: r.index != null ? Number(r.index) : null,
       token: r.token != null ? String(r.token) : null,
       source: r.source || null,
+      slide_id: (r.slide_id != null && r.slide_id !== "")
+        ? String(r.slide_id)
+        : (state.slide && state.slide.id ? String(state.slide.id) : null),
+      slide: (r.slide != null && r.slide !== "")
+        ? String(r.slide)
+        : (state.slide && state.slide.name ? String(state.slide.name) : null),
     };
+  }
+
+  function previewSourceMatchesCurrentSlide(src) {
+    if (!src) return true;
+    if (!state.slide) return false;
+    var curId = state.slide.id ? String(state.slide.id) : "";
+    var curName = state.slide.name ? String(state.slide.name) : "";
+    if (src.slide_id && curId) return String(src.slide_id) === curId;
+    if (src.slide && curName) return String(src.slide) === curName;
+    return false;
   }
 
   function matchesPreviewSource(src, item) {
@@ -1379,6 +1417,9 @@
     if (editItem && !shareItemBelongsToCurrentSlide(editItem)) {
       clearEditItem();
     }
+    if (state.roiPreviewSource && !previewSourceMatchesCurrentSlide(state.roiPreviewSource)) {
+      exitRoi();
+    }
     var W = Number(state.slide.width), H = Number(state.slide.height);
     if (hasActiveRoiDraft()) {
       var dr = { x: state.roi.x, y: state.roi.y, w: roiW(), h: roiH() };
@@ -1422,6 +1463,7 @@
     var target = getExportableShareRectTarget(itemArg);
     if (!state.slide || !target) {
       syncExportBtnState();
+      updateCtxBar();
       return;
     }
     var r = target.rect;
@@ -3550,12 +3592,59 @@
       });
   }
 
+  // 跨片列表跳转公共协调器：
+  //   - 为本次跳转绑定预期换片代次（jumpSeq = slideSwitchSeq + 1），并在换片时由
+  //     openSlide -> cancelPendingJump() 立即注销旧 open 监听与 focus 定时器；
+  //   - open 回调、doJump 与延迟聚焦执行前均复核「未作废 + 代次一致 + 目标归属当前切片」。
+  function startCrossSlideJump(r, afterFn) {
+    cancelPendingJump();
+    var jumpSeq = slideSwitchSeq + 1;
+    var timerId = null;
+    var active = true;
+    var cleanup = function () {
+      active = false;
+      if (timerId != null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (viewer) viewer.removeHandler("open", handler);
+      if (pendingJumpCleanup === cleanup) pendingJumpCleanup = null;
+    };
+    var handler = function () {
+      if (viewer) viewer.removeHandler("open", handler);
+      if (!active || slideSwitchSeq !== jumpSeq || !roiMatchesCurrentSlide(r)) {
+        cleanup();
+        return;
+      }
+      doJump(r);
+      // 等标注加载完再聚焦/选中（期间再次换片则由 cancelPendingJump 取消定时器）
+      timerId = setTimeout(function () {
+        timerId = null;
+        if (!active || slideSwitchSeq !== jumpSeq || !roiMatchesCurrentSlide(r)) {
+          cleanup();
+          return;
+        }
+        cleanup();
+        afterFn();
+      }, 300);
+    };
+    pendingJumpCleanup = cleanup;
+    if (viewer) viewer.addHandler("open", handler);
+    openSlide(r.slide_id || r.slide, { preservePendingJump: true });
+    if (slideSwitchSeq !== jumpSeq) {
+      cleanup();
+    }
+  }
+
   // 跳转到指定 ROI：切到对应切片，OSD open 后定位。
   // P2：优先按 roi 的 slide_id 定位操作键；无 id 历史行按名称快照
   function jumpToRoi(r) {
+    if (!r) return;
+    cancelPendingJump();
     var needSwitch = !roiMatchesCurrentSlide(r);
     // §6.1：定位 = 选中高亮（不再隐藏其它标记；「只看这条」在 ⋯ 内）
     var focusAfter = function () {
+      if (!state.slide || !roiMatchesCurrentSlide(r)) return;
       var match = null;
       for (var i = 0; i < currentRois.length; i++) {
         var it = currentRois[i];
@@ -3574,15 +3663,7 @@
       updateCtxBar();
     };
     if (needSwitch) {
-      // 一次性监听 open 完成后定位
-      var handler = function () {
-        viewer.removeHandler("open", handler);
-        doJump(r);
-        // 等标注加载完再聚焦
-        setTimeout(focusAfter, 300);
-      };
-      viewer.addHandler("open", handler);
-      openSlide(r.slide_id || r.slide);
+      startCrossSlideJump(r, focusAfter);
     } else {
       doJump(r);
       focusAfter();
@@ -3591,25 +3672,24 @@
 
   // 跳转并在加载完成后选中该标注进入编辑态
   function jumpAndEdit(r) {
+    if (!r) return;
+    cancelPendingJump();
     var needSwitch = !roiMatchesCurrentSlide(r);
     var doSelect = function () {
-      // 在 currentRois 中找到匹配项（按 index+token）并选中
+      if (!state.slide || !roiMatchesCurrentSlide(r)) return;
+      // 在 currentRois 中找到匹配项（优先 annotation_id，回退 index+token）并选中
       var match = null;
       for (var i = 0; i < currentRois.length; i++) {
         var it = currentRois[i];
-        if (it.index === r.index && it.token === r.token) { match = it; break; }
+        var same = r.annotation_id
+          ? (String(it.annotation_id || "") === String(r.annotation_id))
+          : (it.index === r.index && it.token === r.token);
+        if (same) { match = it; break; }
       }
       if (match) selectEditItem(match);
     };
     if (needSwitch) {
-      var handler = function () {
-        viewer.removeHandler("open", handler);
-        doJump(r);
-        // 等标注加载完再选中
-        setTimeout(doSelect, 300);
-      };
-      viewer.addHandler("open", handler);
-      openSlide(r.slide_id || r.slide);
+      startCrossSlideJump(r, doSelect);
     } else {
       doJump(r);
       doSelect();
@@ -3617,6 +3697,7 @@
   }
 
   function doJump(r) {
+    if (!r || !state.slide || !roiMatchesCurrentSlide(r)) return;
     var typ = r.type || "rect";
     var x, y, side;
     if (typ === "arrow") {
@@ -3669,7 +3750,9 @@
   // ROI 模式或箭头/描图绘制模式任一激活时，显示底部主栏上方的上下文条
   // （标记人/备注输入 + 保存选区/导出）。桌面端不受影响（display:contents）。
   function updateCtxBar() {
-    var on = hasActiveRoiDraft() || state.drawMode != null || isExportableShareRectItem(editItem);
+    var draftValid = hasActiveRoiDraft() &&
+      (!state.roiPreviewSource || previewSourceMatchesCurrentSlide(state.roiPreviewSource));
+    var on = draftValid || state.drawMode != null || isExportableShareRectItem(editItem);
     document.body.classList.toggle("ctx-on", on);
   }
 
@@ -3821,6 +3904,7 @@
     selectEditItem: selectEditItem,
     clearEditItem: clearEditItem,
     jumpToRoi: jumpToRoi,
+    jumpAndEdit: jumpAndEdit,
     openSlide: openSlide,
     rebuildRoi: rebuildRoi,
     exitRoi: exitRoi,

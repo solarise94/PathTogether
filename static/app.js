@@ -10395,7 +10395,8 @@
   // 还会覆盖 state.roi 破坏 ROI 模式选区）。改为复用既有的"选中态高亮"：
   // 被 editItem 选中的标注在 redrawAnnoCanvas/drawAnnoItem 中以蓝色描边。
   function jumpToAnno(it) {
-    if (!state.slide || !viewer || !viewer.viewport) return;
+    if (!it || !state.slide || !viewer || !viewer.viewport) return null;
+    if (!itemBelongsToCurrentSlide(it)) return null;
     var typ = it.type || "rect";
     var x, y, side;
     if (typ === "arrow") {
@@ -10428,9 +10429,10 @@
       syncAnnoAllBtns();
     }
     var match = null;
-    var items = flatAnnoItems();
+    var items = currentAnnotationsSlide === state.slide ? flatAnnoItems() : [];
     for (var i = 0; i < items.length; i++) {
       var f = items[i];
+      if (!itemBelongsToCurrentSlide(f)) continue;
       if (f.token === it.token && Number(f.ts) === Number(it.ts) &&
           (f.type || "rect") === (it.type || "rect")) { match = f; break; }
     }

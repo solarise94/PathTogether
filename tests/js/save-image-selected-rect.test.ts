@@ -596,6 +596,7 @@ async function bootMainApp(opts: MainBootOpts = {}) {
 interface ShareBootOpts {
 	savedRois?: Array<Record<string, unknown>>;
 	deferCrop?: boolean;
+	extraSlides?: Array<Record<string, unknown>>;
 }
 
 async function bootShareApp(opts: ShareBootOpts = {}) {
@@ -605,6 +606,18 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 	const cropUrls: string[] = [];
 	const savedRois = (opts.savedRois || []).map((x) => ({ ...x }));
 	let resolveDeferredCrop: (() => void) | null = null;
+	let deferViewerOpen = false;
+	let deferRoisFetch = false;
+	const pendingOpenFns: Array<() => void> = [];
+	const pendingRoisResolvers: Array<() => void> = [];
+	const origOpen = mv.viewer.open;
+	mv.viewer.open = () => {
+		if (deferViewerOpen) {
+			pendingOpenFns.push(() => origOpen());
+			return;
+		}
+		origOpen();
+	};
 
 	const fetchImpl = vi.fn((url: string, init?: RequestInit) => {
 		const u = String(url);
@@ -612,18 +625,21 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 		if (u.endsWith("/api/slides")) {
 			return Promise.resolve({
 				ok: true, status: 200,
-				json: () => Promise.resolve([{
-					slide_id: SLIDE_ID,
-					name: SLIDE,
-					display_name: "分享切片",
-					original_filename: SLIDE,
-					width: SLIDE_W,
-					height: SLIDE_H,
-					mpp_x: SLIDE_MPP,
-					mpp_y: SLIDE_MPP,
-					mpp_source: "metadata",
-					exists: true,
-				}]),
+				json: () => Promise.resolve([
+					{
+						slide_id: SLIDE_ID,
+						name: SLIDE,
+						display_name: "分享切片A",
+						original_filename: SLIDE,
+						width: SLIDE_W,
+						height: SLIDE_H,
+						mpp_x: SLIDE_MPP,
+						mpp_y: SLIDE_MPP,
+						mpp_source: "metadata",
+						exists: true,
+					},
+					...(opts.extraSlides || []),
+				]),
 			});
 		}
 		if (u.endsWith("/api/config")) {
@@ -647,10 +663,16 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 			return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
 		}
 		if (u.endsWith("/api/rois")) {
-			return Promise.resolve({
+			const makeResp = () => ({
 				ok: true, status: 200,
 				json: () => Promise.resolve(savedRois.map((x) => ({ ...x }))),
 			});
+			if (deferRoisFetch) {
+				return new Promise((resolve) => {
+					pendingRoisResolvers.push(() => resolve(makeResp()));
+				});
+			}
+			return Promise.resolve(makeResp());
 		}
 		if (u.includes("/crop")) {
 			cropUrls.push(u);
@@ -710,6 +732,7 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 
 	const share = w.HP_SHARE as {
 		state: {
+			slide: { id: string; name: string; width: number; height: number } | null;
 			roiMode: number | null;
 			roiDraftActive: boolean;
 			roiPreviewSource: Record<string, unknown> | null;
@@ -721,6 +744,9 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 		selectEditItem: (it: Record<string, unknown>) => void;
 		clearEditItem: () => void;
 		jumpToRoi: (r: Record<string, unknown>) => void;
+		jumpAndEdit: (r: Record<string, unknown>) => void;
+		openSlide: (ref: string) => void;
+		rebuildRoi: (x: number, y: number, w: number, h: number, sizeMm?: number | null, previewSource?: Record<string, unknown> | null) => void;
 		deleteRoi: (target: Record<string, unknown> | number) => void;
 		toggleRoi: (sizeMm: number) => void;
 		exitRoi: () => void;
@@ -736,6 +762,19 @@ async function bootShareApp(opts: ShareBootOpts = {}) {
 		share,
 		cropUrls,
 		findAnnoToolbar,
+		setDeferViewerOpen: (v: boolean) => { deferViewerOpen = v; },
+		setDeferRoisFetch: (v: boolean) => { deferRoisFetch = v; },
+		flushLastViewerOpen: () => {
+			const fn = pendingOpenFns.pop();
+			pendingOpenFns.length = 0;
+			if (fn) fn();
+		},
+		flushAllRoisFetches: () => {
+			while (pendingRoisResolvers.length) {
+				const fn = pendingRoisResolvers.shift();
+				if (fn) fn();
+			}
+		},
 		releaseCrop: () => { if (resolveDeferredCrop) resolveDeferredCrop(); },
 	};
 }
@@ -1398,5 +1437,136 @@ describe("10. P2 复核闭环：分享页列表预览草稿生命周期与手机
 		expect(exportBtn.disabled).toBe(true);
 		expect(h.share.getExportableShareRectTarget()).toBeNull();
 		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
+	});
+});
+
+describe("11. P1 终轮闭环：分享页快速切切片跳转作废与预览草稿来源切片校验", () => {
+	it("11a. A 列表点 B 矩形 → B 未打开时切回 A → A 打开且列表尚未回包：不生成 B 草稿、不点亮 #export-btn、不向 A 发裁剪", async () => {
+		const rectB = {
+			index: 0,
+			annotation_id: "share-slideB-rect-1",
+			token: "tok_saveimg",
+			slide: SLIDE_2,
+			slide_id: SLIDE_2_ID,
+			type: "rect",
+			x: 80,
+			y: 100,
+			w: 200,
+			h: 190,
+			size_mm: 0,
+			label: "切片B矩形",
+			source: "me",
+			ts: 1700000950,
+		};
+		const h = await bootShareApp({
+			savedRois: [rectB],
+			extraSlides: [{
+				slide_id: SLIDE_2_ID,
+				name: SLIDE_2,
+				display_name: "分享切片B",
+				original_filename: SLIDE_2,
+				width: 800,
+				height: 800,
+				mpp_x: SLIDE_MPP,
+				mpp_y: SLIDE_MPP,
+				mpp_source: "metadata",
+				exists: true,
+			}],
+		});
+		const exportBtn = h.doc.getElementById("export-btn");
+		expect(h.share.state.slide?.id).toBe(SLIDE_ID);
+		expect(exportBtn.disabled).toBe(true);
+
+		// 开启异步 viewer.open 与延迟 /api/rois，精确复现跨片竞态窗口
+		h.setDeferViewerOpen(true);
+		h.setDeferRoisFetch(true);
+
+		// 场景 1：jumpToRoi 点 B 矩形 → B 尚未 open → 切回 A → A open（此时 /api/rois 仍未回包）
+		h.share.jumpToRoi(rectB);
+		h.share.openSlide(SLIDE_ID);
+		h.flushLastViewerOpen();
+		await flush(8);
+
+		expect(h.share.state.slide?.id).toBe(SLIDE_ID);
+		expect(h.share.state.roiDraftActive).toBe(false);
+		expect(h.share.state.roiPreviewSource).toBeNull();
+		expect(exportBtn.disabled).toBe(true);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
+		expect(h.share.getExportableShareRectTarget()).toBeNull();
+		exportBtn.dispatch("click");
+		await h.share.exportCrop();
+		expect(h.cropUrls).toHaveLength(0);
+
+		// 场景 2：jumpAndEdit 同路径复现 → 同样不生成 B 草稿、不发裁剪请求
+		h.share.jumpAndEdit(rectB);
+		h.share.openSlide(SLIDE_ID);
+		h.flushLastViewerOpen();
+		await flush(8);
+
+		expect(h.share.state.slide?.id).toBe(SLIDE_ID);
+		expect(h.share.state.roiDraftActive).toBe(false);
+		expect(h.share.state.roiPreviewSource).toBeNull();
+		expect(exportBtn.disabled).toBe(true);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
+		exportBtn.dispatch("click");
+		await h.share.exportCrop();
+		expect(h.cropUrls).toHaveLength(0);
+
+		// 场景 3：兜底校验——即便列表预览草稿携带异片来源信息，目标解析与导出也立即清理并拒绝导出
+		h.share.rebuildRoi(80, 100, 200, 190, null, rectB);
+		expect(h.share.state.roiDraftActive).toBe(false);
+		h.share.state.roiDraftActive = true;
+		h.share.state.roi.x = 80;
+		h.share.state.roi.y = 100;
+		h.share.state.roi.w = 200;
+		h.share.state.roi.h = 190;
+		h.share.state.roiPreviewSource = {
+			annotation_id: rectB.annotation_id,
+			index: 0,
+			token: rectB.token,
+			source: "me",
+			slide_id: SLIDE_2_ID,
+			slide: SLIDE_2,
+		};
+		expect(h.share.getExportableShareRectTarget()).toBeNull();
+		expect(h.share.state.roiDraftActive).toBe(false);
+		expect(h.share.state.roiPreviewSource).toBeNull();
+		expect(exportBtn.disabled).toBe(true);
+		expect(h.doc.body.classList.contains("ctx-on")).toBe(false);
+		await h.share.exportCrop();
+		expect(h.cropUrls).toHaveLength(0);
+
+		h.flushAllRoisFetches();
+		await flush(8);
+	});
+
+	it("11b. 主工作台对称保护：切换到新切片后，对旧片矩形调用 jumpToAnno 拒绝选中并保持置灰", async () => {
+		const oldRect = {
+			annotation_id: "anno-jump-old-slide",
+			token: "admin",
+			index: 0,
+			ts: 1700000960,
+			slide: SLIDE,
+			slide_id: SLIDE_ID,
+			type: "rect",
+			x: 80,
+			y: 100,
+			w: 200,
+			h: 190,
+			label: "旧片矩形",
+			can_edit: true,
+			revision: 1,
+		};
+		const h = await bootMainApp({ initialItems: [oldRect] });
+		const saveBtn = h.doc.getElementById("save-btn");
+
+		h.hooks.openSlide(SLIDE_2_ID);
+		await flush(20);
+		expect(h.hooks.viewerState.slide.id).toBe(SLIDE_2_ID);
+		expect(h.hooks.jumpToAnno(oldRect)).toBeNull();
+		expect(saveBtn.disabled).toBe(true);
+		expect(h.hooks.getExportableRectTarget()).toBeNull();
+		await h.hooks.saveCrop();
+		expect(h.cropUrls).toHaveLength(0);
 	});
 });

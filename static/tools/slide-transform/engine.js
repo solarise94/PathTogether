@@ -1606,7 +1606,7 @@ export function compareBundleIdentity(expected, actual) {
 /// records as `outputProfile` and in every journal generation).
 export const OUTPUT_PROFILES = {
   BF_CLASSIC: 'bf-classic', // classic multi-IFD JPEG BigTIFF (.tif)
-  BF_OME: 'bf-ome',         // RGB OME-BigTIFF, SubIFD pyramid (.ome.tif)
+  BF_OME: 'bf-ome',         // RGB OME-BigTIFF, SubIFD pyramid (.tif)
   FL_OME: 'fl-ome',         // multichannel OME-BigTIFF (.ome.tif)
 };
 

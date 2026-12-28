@@ -2636,6 +2636,7 @@
     promotePreviousPreview();
     cancelSlideDeal();
     clearBaseThumb();
+    pendingAnnoSelect = null;
     var seq = ++openSlideSeq;
     slideOpenActive = seq;   // viewer.open 的同步 close 属于换片：保留连续图层
     if (cardSource) startSlideDeal(ref, seq, cardSource);
@@ -2707,7 +2708,10 @@
         //（"切片名 · PathTogether Beta"）；侧栏选中行/切片信息菜单/面板标题仍在。
         updateDocTitle(slideDisplayName(state.slide) || info.name);
         updateMppSetterVisibility();
+        pendingAnnoSelect = null;
+        if (editDrag) cancelEditDragRestore();
         exitRoi();
+        clearEditItem();
         // Wave 3（普通图片兼容）：缺物理标尺（mpp_source="missing"）时单位区
         // 直接落到 px 并禁用 mm/µm 预设——首次打开即可进行像素操作，不要求
         // 先填写虚假标尺；显式 setMpp 后由 syncUnitAvailability 重新放开。
@@ -2765,6 +2769,7 @@
         armTempViewTimer(state.slide);
         updateCanvasSlideLabel();
         syncAnnoExportBtn();
+        syncSaveBtnState();
         // 反馈记录器（§3）：打开切片记入 nav 事件并更新快照的当前切片
         fbRecSetSlide(info.slide_id || info.name || null);
         fbRecLog("nav", { slide_id: info.slide_id || info.name || null, phase: "slide_open" });
@@ -3141,7 +3146,11 @@
     countHighlight = null;
     state.mppX = null;
     state.roiMode = null;
+    pendingAnnoSelect = null;
+    if (editDrag) cancelEditDragRestore();
+    clearEditItem();
     syncAnnoExportBtn();
+    syncSaveBtnState();
     clearTempViewTimer();
     // 复位换片标记：随后的 viewer.close 是显式清屏，close 处理器会连桥接
     // 层一起清理（临时查看到期必须同时清掉保留的背景/预览，§4.2.8）
@@ -3282,6 +3291,7 @@
     viewer.viewport.setRotation(state.rotation);
     updateRoiOverlay();
     redrawAnnoCanvas();
+    if (annoToolbarEl && !annoToolbarEl.hidden) updateAnnoToolbarPos();
   }
   function flip() {
     if (!viewer || !viewer.viewport || !viewer.viewport.toggleFlip) return;
@@ -3292,6 +3302,7 @@
     syncBaseThumb();
     redrawAnnoCanvas();
     updateRoiOverlay();
+    if (annoToolbarEl && !annoToolbarEl.hidden) updateAnnoToolbarPos();
   }
   function reset() {
     if (!viewer || !viewer.viewport) return;
@@ -3358,22 +3369,43 @@
     return wx.toFixed(1) + " × " + hy.toFixed(1) + " μm";
   }
 
-  // 矩形几何归一（§6.2）：负方向归一、整数、边界约束
-  // x>=0,y>=0,w>=1,h>=1,x+w<=W,y+h<=H。非法输入（NaN/Infinity/负值）返回 null。
-  // 不做 w*h 面积闸：创建/编辑必须保留用户真实几何，不得静默缩放或截停；
-  // 超预算只在导出/裁剪时由服务端 crop_guard 明确报错。
+  // 矩形是否部分超出切片边界（允许超框但导出补白底）
+  function isRectOutOfBounds(r, W, H) {
+    if (!r || !(W > 0) || !(H > 0)) return false;
+    return r.x < 0 || r.y < 0 || r.x + r.w > W || r.y + r.h > H;
+  }
+
+  // 矩形与切片 [0, W)×[0, H) 的整数像素交集；无交集返回 null
+  function intersectRectWithSlide(r, W, H) {
+    if (!r || !(W > 0) || !(H > 0)) return null;
+    var x = Math.round(Number(r.x)), y = Math.round(Number(r.y));
+    var w = Math.round(Number(r.w)), h = Math.round(Number(r.h));
+    if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return null;
+    var x0 = Math.max(0, x);
+    var y0 = Math.max(0, y);
+    var x1 = Math.min(Math.round(W), x + w);
+    var y1 = Math.min(Math.round(H), y + h);
+    var iw = x1 - x0, ih = y1 - y0;
+    if (iw <= 0 || ih <= 0) return null;
+    return { x: x0, y: y0, w: iw, h: ih };
+  }
+
+  // 矩形几何归一（§6.2 + 超框支持）：负方向归一、整数、单边 1..RECT_MAX_SIDE_PX，
+  // 允许部分超出切片四边，但按「保交集夹取」保证至少与切片有 1×1 像素交集。
+  // 不做 w*h 面积闸：超预算只在导出/裁剪时由服务端 crop_guard 明确报错。
   function normalizeRect(x0, y0, x1, y1) {
     var W = state.slide.width, H = state.slide.height;
     if (![x0, y0, x1, y1].every(isFinite)) return null;
-    var x = Math.max(0, Math.round(Math.min(x0, x1)));
-    var y = Math.max(0, Math.round(Math.min(y0, y1)));
+    if (!(W > 0) || !(H > 0)) return null;
+    var x = Math.round(Math.min(x0, x1));
+    var y = Math.round(Math.min(y0, y1));
     var w = Math.round(Math.abs(x1 - x0));
     var h = Math.round(Math.abs(y1 - y0));
     w = Math.min(Math.max(w, 1), RECT_MAX_SIDE_PX);
     h = Math.min(Math.max(h, 1), RECT_MAX_SIDE_PX);
-    x = Math.min(x, Math.max(0, W - w));
-    y = Math.min(y, Math.max(0, H - h));
-    if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > W || y + h > H) return null;
+    x = clamp(x, 1 - w, W - 1);
+    y = clamp(y, 1 - h, H - 1);
+    if (!intersectRectWithSlide({ x: x, y: y, w: w, h: h }, W, H)) return null;
     return { x: x, y: y, w: w, h: h };
   }
 
@@ -3390,12 +3422,14 @@
     return { w: wPx, h: Math.max(1, Math.round(wPx / ratio)) };
   }
 
-  // 在给定中心放置 w×h（clamp 到切片内，保大小移到边缘）
+  // 在给定中心放置 w×h（允许超框自然跨出两边；用保交集夹取防止拖离切片）
   function placeRectAtCenter(cx, cy, w, h) {
     var W = state.slide.width, H = state.slide.height;
-    var x = clamp(Math.round(cx - w / 2), 0, Math.max(0, W - w));
-    var y = clamp(Math.round(cy - h / 2), 0, Math.max(0, H - h));
-    state.roi.x = x; state.roi.y = y; state.roi.w = w; state.roi.h = h;
+    var nw = clamp(Math.round(w), 1, RECT_MAX_SIDE_PX);
+    var nh = clamp(Math.round(h), 1, RECT_MAX_SIDE_PX);
+    var x = clamp(Math.round(cx - nw / 2), 1 - nw, W - 1);
+    var y = clamp(Math.round(cy - nh / 2), 1 - nh, H - 1);
+    state.roi.x = x; state.roi.y = y; state.roi.w = nw; state.roi.h = nh;
   }
 
   // 进入/退出矩形工具（与箭头/自由手绘互斥；完成/取消后恢复导航）
@@ -3424,6 +3458,7 @@
     els.roiRectBtn.setAttribute("aria-expanded", "true");
     if (viewer) viewer.setMouseNavEnabled(false);
     updateRoiButtons();
+    syncSaveBtnState();
     updateCtxBar();
     toast(t("roi.rect.tip"), "info");
     updateResearchBusy();  // P3：矩形工具激活取消稳定观察检测
@@ -3453,7 +3488,7 @@
     if (els.roiSummary) els.roiSummary.hidden = true;
     if (viewer) viewer.setMouseNavEnabled(true);
     updateRoiButtons();
-    els.saveBtn.disabled = true;
+    syncSaveBtnState();
     els.saveAnnoBtn.disabled = true;
     updateCtxBar();
   }
@@ -3499,14 +3534,18 @@
     }
     px = lockRatioAdjust(px.w, px.h);
     var W = state.slide.width, H = state.slide.height;
-    if (px.w > W || px.h > H) { toast(t("roi.input.invalid"), "error"); syncRoiSettings(); return; }
+    if (px.w < 1 || px.h < 1 || px.w > RECT_MAX_SIDE_PX || px.h > RECT_MAX_SIDE_PX) {
+      toast(t("roi.input.invalid"), "error");
+      syncRoiSettings();
+      return;
+    }
     var cx = state.roi.x + state.roi.w / 2;
     var cy = state.roi.y + state.roi.h / 2;
     if (!(state.roi.w > 0)) { cx = W / 2; cy = H / 2; }
     placeRectAtCenter(cx, cy, px.w, px.h);
     createRoiBox();
     updateRoiOverlay();
-    els.saveBtn.disabled = false;
+    syncSaveBtnState();
     els.saveAnnoBtn.disabled = false;
   }
 
@@ -3528,12 +3567,24 @@
     viewer.container.appendChild(roiBox);
   }
 
+  function updateRoiBoxLabel() {
+    if (!roiBox || !state.slide) return;
+    var r = state.roi;
+    if (!(r.w > 0) || !(r.h > 0)) return;
+    var oob = isRectOutOfBounds(r, state.slide.width, state.slide.height);
+    var label = roiBox.querySelector(".roi-label");
+    if (label) {
+      label.textContent = rectPhysicalText(r.w, r.h) +
+        (oob ? " · " + t("roi.oob.hint") : "");
+    }
+    if (roiBox.classList) roiBox.classList.toggle("roi-oob", oob);
+  }
+
   function updateRoiOverlay() {
     if (!roiBox || !state.slide) return;
     var r = state.roi;
     if (!(r.w > 0) || !(r.h > 0)) return;
-    var label = roiBox.querySelector(".roi-label");
-    if (label) label.textContent = rectPhysicalText(r.w, r.h);
+    updateRoiBoxLabel();
     var rect = viewer.viewport.imageToViewportRectangle(r.x, r.y, r.w, r.h);
     var existing = viewer.getOverlayById(roiBox);
     if (existing) {
@@ -3541,11 +3592,11 @@
     } else {
       var opts = { element: roiBox, location: rect,
                    placement: OpenSeadragon.Placement.TOP_LEFT };
-      if (state.rotation % 360 !== 0 && OpenSeadragon.OverlayRotationMode &&
-          OpenSeadragon.OverlayRotationMode.BOUNDING_BOX) {
-        opts.rotationMode = OpenSeadragon.OverlayRotationMode.BOUNDING_BOX;
-      }
       viewer.addOverlay(opts);
+    }
+    if (roiBox.parentNode && roiBox.parentNode.id === "overlay-wrapper-roi-box" &&
+        roiBox.parentNode.style) {
+      roiBox.parentNode.style.zIndex = "6";
     }
     syncRoiSettings();
     updateRoiSummary();
@@ -3575,7 +3626,10 @@
   function updateRoiSummary() {
     if (!els.roiSummary) return;
     var s = rectSummaryText();
-    els.roiSummary.textContent = s;
+    var oob = !!(s && state.slide && isRectOutOfBounds(state.roi, state.slide.width, state.slide.height));
+    els.roiSummary.textContent = oob ? (s + " · " + t("roi.oob.short")) : s;
+    els.roiSummary.title = oob ? t("roi.oob.hint") : t("tb.rect.summary.title");
+    if (els.roiSummary.classList) els.roiSummary.classList.toggle("roi-oob", oob);
     els.roiSummary.hidden = !s;
   }
 
@@ -3647,21 +3701,65 @@
     try { el.releasePointerCapture(info.pointerId); } catch (err) {}
   }
 
+  function isViewportFlipped() {
+    if (!viewer || !viewer.viewport) return !!state.flipped;
+    if (typeof viewer.viewport.getFlip === "function") {
+      return !!viewer.viewport.getFlip();
+    }
+    if (typeof viewer.viewport.flipped === "boolean") {
+      return viewer.viewport.flipped;
+    }
+    return !!state.flipped;
+  }
+
+  function viewerContainerWidth(rect) {
+    if (viewer && viewer.viewport && typeof viewer.viewport.getContainerSize === "function") {
+      var sz = viewer.viewport.getContainerSize();
+      if (sz && isFinite(sz.x) && sz.x > 0) return sz.x;
+    }
+    if (rect && isFinite(rect.width) && rect.width > 0) return rect.width;
+    if (viewer && viewer.container && isFinite(viewer.container.clientWidth) && viewer.container.clientWidth > 0) {
+      return viewer.container.clientWidth;
+    }
+    return 0;
+  }
+
+  // OpenSeadragon 5.x 的 viewerElementToImageCoordinates 不自动处理水平镜像；
+  // 镜像态下与 OSD 内部 click/pan/overlay 同口径先做 vx = containerW - vx 再换算。
+  function clientToImageCoords(clientX, clientY) {
+    var rect = getViewerRect();
+    var vx = clientX - rect.left;
+    var vy = clientY - rect.top;
+    if (isViewportFlipped()) {
+      var cw = viewerContainerWidth(rect);
+      if (cw > 0) vx = cw - vx;
+    }
+    return viewer.viewport.viewerElementToImageCoordinates(
+      new OpenSeadragon.Point(vx, vy));
+  }
+
+  function swapHorizontalHandle(handle) {
+    if (!handle || handle === "move") return handle;
+    return handle.replace(/l|r/g, function (ch) { return ch === "l" ? "r" : "l"; });
+  }
+
   function onRoiPointerDown(e) {
     if (!state.slide) return;
     if (e.button !== 0) return; // 只有主键开启拖拽；右键/中键不启动（留给菜单/平移）
     if (dragInfo || rectDrawInfo) return; // 已有活动手势：其他指针不下场
     e.preventDefault(); e.stopPropagation();
+    var rawHandle = (function () {
+      var t = e.target;
+      return (t && t.dataset && t.dataset.handle) || "move";
+    })();
+    // OSD overlayPreserveContentDirection 在镜像下对 #roi-box 施加 scaleX(-1) 保持文字正向，
+    // 因此 roi-l 视觉上位于图像右边、roi-r 位于图像左边，拖动时对称映射回图像边。
+    var effHandle = isViewportFlipped() ? swapHorizontalHandle(rawHandle) : rawHandle;
     dragInfo = {
       pointerId: e.pointerId,
-      handle: (function () {
-        var t = e.target;
-        return (t && t.dataset && t.dataset.handle) || "move";
-      })(),
+      handle: effHandle,
       startRoi: { x: state.roi.x, y: state.roi.y, w: state.roi.w, h: state.roi.h },
-      startImg: viewer.viewport.viewerElementToImageCoordinates(
-        new OpenSeadragon.Point(e.clientX - getViewerRect().left,
-                                e.clientY - getViewerRect().top)),
+      startImg: clientToImageCoords(e.clientX, e.clientY),
     };
     viewer.setMouseNavEnabled(false);
     bindRectPointerSession(roiBox, dragInfo,
@@ -3674,19 +3772,17 @@
     // 立即按取消收尾，绝不继续用无按键的移动改写几何。
     if (!e.buttons) { onRoiPointerCancel(e); return; }
     e.preventDefault(); e.stopPropagation();
-    var rect = getViewerRect();
-    var curImg = viewer.viewport.viewerElementToImageCoordinates(
-      new OpenSeadragon.Point(e.clientX - rect.left, e.clientY - rect.top));
+    var curImg = clientToImageCoords(e.clientX, e.clientY);
     var s = dragInfo.startRoi;
     var handle = dragInfo.handle;
     var W = state.slide.width, H = state.slide.height;
     var nx = s.x, ny = s.y, nw = s.w, nh = s.h;
     if (handle === "move") {
-      // 平移：保大小，clamp 到边界（到边缘保留大小）
+      // 平移：保大小，允许部分超框，用保交集夹取防拖离切片
       var dx = Math.round(curImg.x - dragInfo.startImg.x);
       var dy = Math.round(curImg.y - dragInfo.startImg.y);
-      nx = clamp(s.x + dx, 0, Math.max(0, W - s.w));
-      ny = clamp(s.y + dy, 0, Math.max(0, H - s.h));
+      nx = clamp(s.x + dx, 1 - s.w, W - 1);
+      ny = clamp(s.y + dy, 1 - s.h, H - 1);
     } else {
       // 边/角：锚定对边/对角，跟随指针（负方向随后归一，§6.2）
       var anchorX = s.x + s.w, anchorY = s.y + s.h; // 默认锚右/下
@@ -3702,6 +3798,62 @@
       var x1 = moveL || moveR ? curImg.x : s.x + s.w;
       var y0 = moveT || moveB ? anchorY : s.y;
       var y1 = moveT || moveB ? curImg.y : s.y + s.h;
+      if (state.roiLockRatio && s.w > 0 && s.h > 0 && isFinite(curImg.x) && isFinite(curImg.y)) {
+        var ratio = s.w / s.h;
+        var hasX = moveL || moveR;
+        var hasY = moveT || moveB;
+        var lockedW, lockedH, dirX, dirY;
+        if (hasX && !hasY) {
+          // 拖左右边：按新宽度等比推高度，垂直方向保持中心不变
+          lockedW = clamp(Math.max(1, Math.round(Math.abs(curImg.x - anchorX))), 1, RECT_MAX_SIDE_PX);
+          lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+          if (lockedH === RECT_MAX_SIDE_PX) {
+            lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+          }
+          dirX = curImg.x >= anchorX ? 1 : -1;
+          x0 = anchorX;
+          x1 = anchorX + dirX * lockedW;
+          var cy = s.y + s.h / 2;
+          y0 = Math.round(cy - lockedH / 2);
+          y1 = y0 + lockedH;
+        } else if (hasY && !hasX) {
+          // 拖上下边：按新高度等比推宽度，水平方向保持中心不变
+          lockedH = clamp(Math.max(1, Math.round(Math.abs(curImg.y - anchorY))), 1, RECT_MAX_SIDE_PX);
+          lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+          if (lockedW === RECT_MAX_SIDE_PX) {
+            lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+          }
+          dirY = curImg.y >= anchorY ? 1 : -1;
+          y0 = anchorY;
+          y1 = anchorY + dirY * lockedH;
+          var cx = s.x + s.w / 2;
+          x0 = Math.round(cx - lockedW / 2);
+          x1 = x0 + lockedW;
+        } else if (hasX && hasY) {
+          // 拖四角：锚定对角，以相对变化更大轴推另一轴
+          var rawW = Math.max(1, Math.abs(curImg.x - anchorX));
+          var rawH = Math.max(1, Math.abs(curImg.y - anchorY));
+          if (Math.abs(rawH - s.h) / Math.max(1, s.h) > Math.abs(rawW - s.w) / Math.max(1, s.w)) {
+            lockedH = clamp(Math.round(rawH), 1, RECT_MAX_SIDE_PX);
+            lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+            if (lockedW === RECT_MAX_SIDE_PX) {
+              lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+            }
+          } else {
+            lockedW = clamp(Math.round(rawW), 1, RECT_MAX_SIDE_PX);
+            lockedH = clamp(Math.max(1, Math.round(lockedW / ratio)), 1, RECT_MAX_SIDE_PX);
+            if (lockedH === RECT_MAX_SIDE_PX) {
+              lockedW = clamp(Math.max(1, Math.round(lockedH * ratio)), 1, RECT_MAX_SIDE_PX);
+            }
+          }
+          dirX = curImg.x >= anchorX ? 1 : -1;
+          dirY = curImg.y >= anchorY ? 1 : -1;
+          x0 = anchorX;
+          x1 = anchorX + dirX * lockedW;
+          y0 = anchorY;
+          y1 = anchorY + dirY * lockedH;
+        }
+      }
       var n = normalizeRect(x0, y0, x1, y1);
       if (!n) return; // 非法（NaN）保持上帧
       nx = n.x; ny = n.y; nw = n.w; nh = n.h;
@@ -3713,6 +3865,8 @@
       OpenSeadragon.Placement.TOP_LEFT
     );
     syncRoiSettings();
+    updateRoiBoxLabel();
+    updateRoiSummary();
   }
 
   function onRoiPointerUp(e) {
@@ -3841,7 +3995,7 @@
         return true;
       }
       px = lockRatioAdjust(px.w, px.h);
-      if (px.w > state.slide.width || px.h > state.slide.height) {
+      if (px.w < 1 || px.h < 1 || px.w > RECT_MAX_SIDE_PX || px.h > RECT_MAX_SIDE_PX) {
         toast(t("roi.input.invalid"), "error");
         viewer.setMouseNavEnabled(true);
         return true;
@@ -3851,7 +4005,7 @@
       createRoiBox();
       updateRoiOverlay();
       if (state.roi.w > 0) {
-        els.saveBtn.disabled = false;
+        syncSaveBtnState();
         els.saveAnnoBtn.disabled = false;
       }
       viewer.setMouseNavEnabled(true);
@@ -3891,6 +4045,7 @@
     }
     viewer.setMouseNavEnabled(true);
     setDrawPhase("idle");
+    syncSaveBtnState();
     return true;
   }
 
@@ -3936,7 +4091,7 @@
       roiBox = null;
       closeAnnoToolbar(); // 框已移除：就近浮条不能留着无主漂浮
     }
-    if (els.saveBtn) els.saveBtn.disabled = true;
+    syncSaveBtnState();
     if (els.saveAnnoBtn) els.saveAnnoBtn.disabled = true;
     setDrawUnsaved(false);
     syncRoiSettings();
@@ -4094,11 +4249,125 @@
   }
 
   // ---------- 保存图片（裁剪） ----------
-  function saveCrop() {
-    if (!state.slide || !rectToolActive()) return;
-    var r = state.roi;
+  var saveCropBusy = false;
+
+  function activeSlideKey() {
+    return state.slide ? String(state.slide.id || state.slide.name || "") : "";
+  }
+
+  function isExplicitAnnoItem(arg) {
+    if (!arg || typeof arg !== "object") return false;
+    if (typeof arg.preventDefault === "function" || "currentTarget" in arg) return false;
+    return true;
+  }
+
+  function itemBelongsToCurrentSlide(it) {
+    if (!it || !state.slide) return false;
+    var curId = state.slide.id ? String(state.slide.id) : "";
+    var curName = state.slide.name ? String(state.slide.name) : "";
+    var hasSlideTag = !!(it.slide_id || it.slide);
+    if (it.slide_id && curId && String(it.slide_id) !== curId) return false;
+    if (it.slide && curName && String(it.slide) !== curName) return false;
+    if (currentAnnotationsSlide === state.slide && flatAnnoItems().indexOf(it) >= 0) {
+      return true;
+    }
+    if (hasSlideTag) {
+      if (it.slide_id && curId) return String(it.slide_id) === curId;
+      if (it.slide && curName) return String(it.slide) === curName;
+      return false;
+    }
+    return false;
+  }
+
+  // 判断某标注是否为可导出图片的有效矩形（须属于当前切片，兼容部分越界、要求与切片有 >=1x1px 交集）
+  function isExportableRectItem(it) {
+    if (!it || !state.slide) return false;
+    if (!itemBelongsToCurrentSlide(it)) return false;
+    if ((it.type || "rect") !== "rect") return false;
+    var x = Number(it.x), y = Number(it.y);
+    var w = rectItemW(it), h = rectItemH(it);
+    if (!isFinite(x) || !isFinite(y) || !(w > 0) || !(h > 0)) return false;
+    var W = Number(state.slide.width), H = Number(state.slide.height);
+    if (W > 0 && H > 0 && !intersectRectWithSlide({ x: x, y: y, w: w, h: h }, W, H)) {
+      return false;
+    }
+    return true;
+  }
+
+  // 解析当前「保存图片」导出目标：
+  //   - 显式传入标注项时仅校验并导出该矩形（用于就近浮条，避免被活动草稿劫持）；
+  //   - 无显式入参时优先活动矩形草稿，其次当前选中的已保存矩形标注（跨片陈旧选中自动清理）。
+  function getExportableRectTarget(explicitItem) {
+    if (!state.slide) return null;
+    if (isExplicitAnnoItem(explicitItem)) {
+      if (isExportableRectItem(explicitItem)) {
+        return {
+          source: "selected",
+          rect: {
+            x: Number(explicitItem.x),
+            y: Number(explicitItem.y),
+            w: rectItemW(explicitItem),
+            h: rectItemH(explicitItem),
+          },
+        };
+      }
+      if (explicitItem === editItem && !itemBelongsToCurrentSlide(explicitItem)) {
+        clearEditItem();
+      }
+      return null;
+    }
+    if (editItem && !itemBelongsToCurrentSlide(editItem)) {
+      clearEditItem();
+    }
+    var W = Number(state.slide.width), H = Number(state.slide.height);
+    if (rectToolActive() && state.roi && state.roi.w > 0 && state.roi.h > 0) {
+      var dr = { x: state.roi.x, y: state.roi.y, w: state.roi.w, h: state.roi.h };
+      if (!(W > 0 && H > 0) || intersectRectWithSlide(dr, W, H)) {
+        return { source: "draft", rect: dr };
+      }
+    }
+    if (isExportableRectItem(editItem)) {
+      return {
+        source: "selected",
+        rect: {
+          x: Number(editItem.x),
+          y: Number(editItem.y),
+          w: rectItemW(editItem),
+          h: rectItemH(editItem),
+        },
+      };
+    }
+    return null;
+  }
+
+  // 统一同步顶栏「保存图片」（#save-btn）的启用态与动态悬停提示
+  function syncSaveBtnState() {
+    if (!els.saveBtn) return;
+    var target = getExportableRectTarget();
+    els.saveBtn.disabled = saveCropBusy || !target;
+    var titleKey = saveCropBusy
+      ? "export.busy"
+      : (!target
+          ? "tb.save.img.disabled"
+          : (target.source === "draft" ? "tb.save.img.draft" : "tb.save.img.selected"));
+    els.saveBtn.title = t(titleKey);
+    if (els.saveBtn.setAttribute) {
+      els.saveBtn.setAttribute("data-i18n-title", titleKey);
+    }
+  }
+
+  function saveCrop(explicitItem) {
+    if (saveCropBusy) return;
+    var itemArg = isExplicitAnnoItem(explicitItem) ? explicitItem : null;
+    var target = getExportableRectTarget(itemArg);
+    if (!state.slide || !target) {
+      syncSaveBtnState();
+      return;
+    }
+    var r = target.rect;
     // P2 合同 §4：crop 走 /api/slides/<id>/crop（ID 通道）；旧后端按名
     var ref = state.slide.id || state.slide.name;
+    var slideNameSnap = state.slide.original_filename || state.slide.name || "slide";
     // Batch 4（§4.4）：多通道切片 crop 与屏幕瓦片同 render_token（服务端用同
     // 一 context 合成，且像素预算按启用通道数计）；RGB/legacy 不带参数
     var token = (channelCtrl && channelCtrl.isMultichannel())
@@ -4106,10 +4375,15 @@
     var url = slideCropUrl(ref, r, token);
     var fp8 = ((channelCtrl && channelCtrl.getFingerprint()) || "").slice(0, 8);
     var multi = !!(channelCtrl && channelCtrl.isMultichannel() && token);
-    var originalText = els.saveBtn.textContent;
-    els.saveBtn.textContent = t("export.busy");
-    els.saveBtn.disabled = true;
-    apiFetch(url)
+    saveCropBusy = true;
+    if (els.saveBtn) els.saveBtn.textContent = t("export.busy");
+    syncSaveBtnState();
+    if (annoToolbarEl && annoToolbarTarget()) {
+      var wasHiddenStart = annoToolbarEl.hidden;
+      renderAnnoToolbar();
+      if (wasHiddenStart) annoToolbarEl.hidden = true;
+    }
+    return apiFetch(url)
       .then(function (res) {
         if (!res.ok) {
           return res.json().then(function (j) {
@@ -4119,8 +4393,7 @@
         return res.blob();
       })
       .then(function (blob) {
-        var stem = (state.slide.original_filename || state.slide.name)
-          .replace(/\.[^.]+$/, "");
+        var stem = slideNameSnap.replace(/\.[^.]+$/, "");
         // 下载文件名与后端 Content-Disposition 同形：含宽高 + 多通道 fp 前 8 位
         var fname = stem + "_x" + Math.round(r.x) + "_y" + Math.round(r.y) +
           "_" + Math.round(r.w) + "x" + Math.round(r.h) + "px" +
@@ -4138,8 +4411,14 @@
       })
       .catch(function (e) { toast(t("export.fail2", { s: e.message }), "error"); })
       .finally(function () {
-        els.saveBtn.textContent = originalText;
-        els.saveBtn.disabled = !rectToolActive();
+        saveCropBusy = false;
+        if (els.saveBtn) els.saveBtn.textContent = t("tb.save.img");
+        syncSaveBtnState();
+        if (annoToolbarEl && annoToolbarTarget()) {
+          var wasHiddenEnd = annoToolbarEl.hidden;
+          renderAnnoToolbar();
+          if (wasHiddenEnd) annoToolbarEl.hidden = true;
+        }
       });
   }
 
@@ -6677,12 +6956,18 @@
     annoCanvasHasContent = false;
   }
 
-  // 把图像坐标转为画布层屏幕坐标（自带旋转支持）
+  // 把图像坐标转为画布层屏幕坐标（自带旋转与水平镜像支持）
   function imgToCanvas(ix, iy) {
     if (!viewer || !viewer.viewport) return { x: 0, y: 0 };
     var p = viewer.viewport.imageToViewerElementCoordinates(
       new OpenSeadragon.Point(ix, iy));
-    return { x: p.x, y: p.y };
+    var x = p.x;
+    if (isViewportFlipped()) {
+      var cw = viewerContainerWidth(viewer.container && viewer.container.getBoundingClientRect
+        ? viewer.container.getBoundingClientRect() : null);
+      if (cw > 0) x = cw - x;
+    }
+    return { x: x, y: p.y };
   }
 
   // 当前切片的标注展开为扁平 item 列表（带 label/type/几何）
@@ -6948,6 +7233,11 @@
         // 有备注气泡时标签改画在框内左上，避免和框顶居中的 callout 叠在一起
         var hasNote = String(it.note || "").trim();
         var sizeTxt = rectItemSizeText(it);
+        if (selected && state.slide &&
+            isRectOutOfBounds({ x: it.x, y: it.y, w: rectItemW(it), h: rectItemH(it) },
+                              state.slide.width, state.slide.height)) {
+          sizeTxt = sizeTxt ? (sizeTxt + " · " + t("roi.oob.hint")) : t("roi.oob.hint");
+        }
         drawLabel(it.label, bbox.x, bbox.y, sizeTxt, null, !!hasNote);
       }
     } else if (typ === "arrow") {
@@ -7368,6 +7658,7 @@
     redrawAnnoCanvas();
     openAnnoToolbar();
     openEditCard(it);
+    syncSaveBtnState();
   }
 
   function clearEditItem() {
@@ -7378,6 +7669,7 @@
     closeAnnoToolbar();
     closeEditCard();
     redrawAnnoCanvas();
+    syncSaveBtnState();
   }
 
   // ---------- 显示全部标记（切换画布层显隐） ----------
@@ -7623,7 +7915,7 @@
         setDrawUnsaved(true);
         if (draft.kind === "rect") {
           if (els.saveAnnoBtn) els.saveAnnoBtn.disabled = false; // 允许按钮重试
-          if (els.saveBtn) els.saveBtn.disabled = false;         // 裁剪导出不受保存失败影响
+          syncSaveBtnState();                                    // 裁剪导出不受保存失败影响
         } else {
           restorePreviewFromDraft(retryDraft);
         }
@@ -7643,6 +7935,7 @@
     syncAnnoAllBtns();
     redrawAnnoCanvas();
     updateCtxBar();
+    syncSaveBtnState();
     // §3.3 narrow 档「只留当前工具」：激活的绘制工具所在组保留在主行
     applyToolbarTier();
     toast(mode === "arrow" ? t("draw.arrow.tip") : t("draw.free.tip"), "info");
@@ -7662,6 +7955,7 @@
     if (viewer) viewer.setMouseNavEnabled(true);
     redrawAnnoCanvas();
     updateCtxBar();
+    syncSaveBtnState();
     applyToolbarTier();
     updateResearchBusy();  // P3
   }
@@ -7887,8 +8181,8 @@
       // 升级 C（§6.1）：四角改双轴、四边改单轴——不再 max(w,h) 正方形化。
       var W = state.slide.width, H = state.slide.height;
       if (d.handle === "move") {
-        it.x = clamp(Math.round(s.x + dx), 0, Math.max(0, W - s.w));
-        it.y = clamp(Math.round(s.y + dy), 0, Math.max(0, H - s.h));
+        it.x = clamp(Math.round(s.x + dx), 1 - s.w, W - 1);
+        it.y = clamp(Math.round(s.y + dy), 1 - s.h, H - 1);
       } else {
         var moveL = d.handle.indexOf("l") >= 0;
         var moveR = d.handle.indexOf("r") >= 0;
@@ -7994,6 +8288,8 @@
         d.item.__vertexEditStart = snapshotGeom(d.item);
       }
     }
+    syncSaveBtnState();
+    if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
   }
 
   // 工单 D：编辑拖拽被打断 → 恢复拖前几何（本地快照），不保留半截修改
@@ -8017,6 +8313,8 @@
     if (viewer) viewer.setMouseNavEnabled(true);
     redrawAnnoCanvas();
     updateAnnoToolbarPos();
+    syncSaveBtnState();
+    if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
   }
 
   // 完成绘制（工单 D）：几何无效 → 只撤当前草稿（留在工具内，QuPath 习惯）；
@@ -8074,11 +8372,9 @@
     return false;
   }
 
-  // 屏幕坐标 → 图像坐标
+  // 屏幕坐标 → 图像坐标（含旋转与水平镜像换算）
   function screenToImg(e) {
-    var rect = viewer.container.getBoundingClientRect();
-    var p = viewer.viewport.viewerElementToImageCoordinates(
-      new OpenSeadragon.Point(e.clientX - rect.left, e.clientY - rect.top));
+    var p = clientToImageCoords(e.clientX, e.clientY);
     return { x: Math.round(p.x), y: Math.round(p.y) };
   }
   function screenPt(e) {
@@ -8188,7 +8484,15 @@
     }
     // 3) 其它（未选中对象 / 锁定 / 只读 / 空白）：不消费——拖动=平移切片；
     //    若松手时位移极小则按单击处理（选择 / 显示锁定态 / 取消选择）。
-    pendingAnnoSelect = { hit: hit, sx: e.clientX, sy: e.clientY, id: e.pointerId };
+    pendingAnnoSelect = {
+      hit: hit,
+      sx: e.clientX,
+      sy: e.clientY,
+      id: e.pointerId,
+      slideKey: activeSlideKey(),
+      slideId: state.slide ? (state.slide.id || null) : null,
+      slideObj: state.slide,
+    };
   }
 
   function routeObjectPointerMove(e) {
@@ -8212,8 +8516,10 @@
     if (pendingAnnoSelect && e.pointerId === pendingAnnoSelect.id) {
       var sel = pendingAnnoSelect;
       pendingAnnoSelect = null;
+      if (!state.slide || sel.slideKey !== activeSlideKey() || sel.slideObj !== state.slide) return;
       if (Math.hypot(e.clientX - sel.sx, e.clientY - sel.sy) > EDIT_CLICK_SLOP_PX) return;
       if (sel.hit) {
+        if (!itemBelongsToCurrentSlide(sel.hit)) return;
         if (sel.hit === editItem) {
           openAnnoToolbar();  // 再次单击已选中对象：保持选择，工具条已在
         } else {
@@ -8400,11 +8706,17 @@
       el.appendChild(annoToolbarButton("aot-readonly", "🔒 " + t("anno.lock.readonly"),
         t("anno.lock.readonly.tip"), null, true));
       el.appendChild(annoAiAttachToolbarButton(it));
+      if (els.saveBtn && isExportableRectItem(it)) {
+        el.appendChild(annoToolbarButton("aot-save-img",
+          saveCropBusy ? t("export.busy") : t("tb.save.img"),
+          saveCropBusy ? t("export.busy") : t("tb.save.img.selected"),
+          function () { saveCrop(it); }, saveCropBusy));
+      }
       el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
         function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
       return;
     }
-    // AI 待复核：[接受] [编辑备注] [✨ 加入 AI 对话] [⋯]
+    // AI 待复核：[接受] [编辑备注] [✨ 加入 AI 对话] [保存图片(仅矩形)] [⋯]
     if (itemIsAiPending(it)) {
       el.appendChild(annoToolbarButton("aot-accept", "✓ " + t("anno.review.accept"),
         t("anno.review.accept.tip"), function () { reviewAnnotation(it, "accept"); }));
@@ -8418,6 +8730,12 @@
     // ✨ 加入 AI 对话：主条目（UX 改版 2026-10-18：从 ⋯ 提到工具条；锁定
     // 移入 ⋯）。冻结与发射在**点击时刻**执行——菜单打开不再预冻结。
     el.appendChild(annoAiAttachToolbarButton(it));
+    if (els.saveBtn && isExportableRectItem(it)) {
+      el.appendChild(annoToolbarButton("aot-save-img",
+        saveCropBusy ? t("export.busy") : t("tb.save.img"),
+        saveCropBusy ? t("export.busy") : t("tb.save.img.selected"),
+        function () { saveCrop(it); }, saveCropBusy));
+    }
     // 锁定/解锁移入 ⋯ 菜单（openAnnoToolbarMenu），工具条不再占位。
     el.appendChild(annoToolbarButton("aot-more", "⋯", t("anno.toolbar.more"),
       function (menuWasOpen) { if (!menuWasOpen) openAnnoToolbarMenu(it); }));
@@ -8575,23 +8893,61 @@
     annoToolbarMenuEl = menu;
   }
 
-  // 工具条定位：对象上方、靠左对齐外接框；顶部放不下翻到对象下方/内部；
-  // 左右 clamp 在视窗内（§6.1 出视窗翻转）。
+  // 工具条定位：优先放在可见外接框外侧（上/下/右/左，避开手柄外扩半径与 DOM 标签）；
+  // 四侧视口都放不下而必须落入对象内部时，避开四角与四边手柄热点区域（保留 ≥24px 边缘安全区），
+  // 绝不覆盖角柄中心（含 180° 旋转及水平镜像）。
   function updateAnnoToolbarPos() {
     if (!annoToolbarEl || annoToolbarEl.hidden || !viewer) return;
     var target = annoToolbarTarget();
     if (!target) { annoToolbarEl.hidden = true; return; }
-    var bb;
+    var bb = null;
+    var rawBB = null;
+    var handlePts = [];
+
+    function pushRectHandles(quad) {
+      if (!quad || quad.length < 4) return;
+      for (var i = 0; i < 4; i++) {
+        var a = quad[i], b = quad[(i + 1) % 4];
+        handlePts.push([a[0], a[1]]);
+        handlePts.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+      }
+    }
+
     if (target === "draft") {
       var r = state.roi;
       var q = AG.rectQuad(r.x, r.y, r.w, r.h, imgToCanvas);
-      bb = AG.quadBBox(q);
-      // DOM 标签 #roi-box .roi-label 位于框上方 24px，一并避开
-      if (bb) bb = { x: bb.x, y: bb.y - 24, w: bb.w, h: bb.h + 24 };
+      rawBB = AG.quadBBox(q);
+      pushRectHandles(q);
+      bb = rawBB;
+      // DOM 标签 #roi-box .roi-label 在 0° 时位于框上方 24px；180° 旋转后翻到框下方 24px
+      var rotDeg = ((Number(state.rotation) || 0) % 360 + 360) % 360;
+      if (bb) {
+        if (rotDeg === 0) bb = { x: bb.x, y: bb.y - 24, w: bb.w, h: bb.h + 24 };
+        else if (rotDeg === 180) bb = { x: bb.x, y: bb.y, w: bb.w, h: bb.h + 24 };
+      }
     } else {
       bb = itemScreenBBox(target);
+      var typ = target.type || "rect";
+      if (typ === "rect") {
+        var sq = rectScreenQuad(target);
+        rawBB = sq.bbox;
+        pushRectHandles(sq.quad);
+      } else if (typ === "arrow") {
+        var p1 = imgToCanvas(target.x1, target.y1);
+        var p2 = imgToCanvas(target.x2, target.y2);
+        handlePts.push([p1.x, p1.y], [p2.x, p2.y]);
+        rawBB = AG.quadBBox([[p1.x, p1.y], [p2.x, p2.y]]);
+      } else if (Array.isArray(target.points) && target.points.length) {
+        var pts = target.points.map(function (pt) {
+          var c = imgToCanvas(pt[0], pt[1]);
+          return [c.x, c.y];
+        });
+        rawBB = AG.quadBBox(pts);
+        if (typ === "polygon") handlePts = pts;
+      }
+      if (!rawBB) rawBB = bb;
     }
-    if (!bb) { annoToolbarEl.hidden = true; return; }
+    if (!bb || !rawBB) { annoToolbarEl.hidden = true; return; }
     var tw = annoToolbarEl.offsetWidth, th = annoToolbarEl.offsetHeight;
     if (!tw) {  // display 前测量：先挂上再量
       annoToolbarEl.style.visibility = "hidden";
@@ -8599,10 +8955,99 @@
       annoToolbarEl.style.visibility = "";
     }
     var vw = viewer.container.clientWidth, vh = viewer.container.clientHeight;
-    var x = clamp(bb.x, 8, Math.max(8, vw - tw - 8));
-    var y = bb.y - th - 8;
-    if (y < 8) y = bb.y + bb.h + 8;                       // 上方放不下 → 下方
-    if (y + th > vh - 8) y = clamp(bb.y + 8, 8, Math.max(8, vh - th - 8)); // 仍放不下 → 对象内部
+    var PAD = 8;
+    var maxX = Math.max(PAD, vw - tw - PAD);
+    var maxY = Math.max(PAD, vh - th - PAD);
+
+    function inView(cx, cy) {
+      return cx >= PAD && cy >= PAD && (cx + tw) <= (vw - PAD) && (cy + th) <= (vh - PAD);
+    }
+    function hitsHandle(cx, cy, radius) {
+      for (var i = 0; i < handlePts.length; i++) {
+        var hx = handlePts[i][0], hy = handlePts[i][1];
+        if (cx < hx + radius && (cx + tw) > hx - radius &&
+            cy < hy + radius && (cy + th) > hy - radius) {
+          return true;
+        }
+      }
+      return false;
+    }
+    function minHandleDist(cx, cy) {
+      if (!handlePts.length) return Infinity;
+      var best = Infinity;
+      for (var i = 0; i < handlePts.length; i++) {
+        var hx = handlePts[i][0], hy = handlePts[i][1];
+        var dx = hx < cx ? (cx - hx) : (hx > cx + tw ? hx - (cx + tw) : 0);
+        var dy = hy < cy ? (cy - hy) : (hy > cy + th ? hy - (cy + th) : 0);
+        var d = Math.hypot(dx, dy);
+        if (d < best) best = d;
+      }
+      return best;
+    }
+
+    // 1. 优先放在对象可见外接框外侧：上方 → 下方 → 右侧 → 左侧（避开手柄外扩半径 6px）
+    var xBase = clamp(bb.x, PAD, maxX);
+    var yMid = clamp(rawBB.y + (rawBB.h - th) / 2, PAD, maxY);
+    var outerCandidates = [
+      { x: xBase, y: bb.y - th - 8 },
+      { x: xBase, y: bb.y + bb.h + 8 },
+      { x: rawBB.x + rawBB.w + 10, y: yMid },
+      { x: rawBB.x - tw - 10, y: yMid },
+    ];
+    var chosen = null;
+    for (var oi = 0; oi < outerCandidates.length; oi++) {
+      var oc = outerCandidates[oi];
+      if (inView(oc.x, oc.y) && !hitsHandle(oc.x, oc.y, 7)) {
+        chosen = oc;
+        break;
+      }
+    }
+
+    // 2. 四侧视口均放不下时，落入可见交集内部并避开四角/四边手柄（≥24px 边缘安全区）
+    if (!chosen) {
+      var visL = Math.max(rawBB.x, PAD);
+      var visR = Math.min(rawBB.x + rawBB.w, vw - PAD);
+      var visT = Math.max(rawBB.y, PAD);
+      var visB = Math.min(rawBB.y + rawBB.h, vh - PAD);
+      var INNER = 24;
+      var cxCenter = clamp((visL + visR - tw) / 2, PAD, maxX);
+      var cyCenter = clamp((visT + visB - th) / 2, PAD, maxY);
+      var innerCandidates = [
+        { x: cxCenter, y: cyCenter },
+        { x: cxCenter, y: clamp(Math.max(visT, rawBB.y + INNER), PAD, maxY) },
+        { x: cxCenter, y: clamp(Math.min(visB - th, rawBB.y + rawBB.h - INNER - th), PAD, maxY) },
+        { x: clamp(Math.max(visL, rawBB.x + INNER), PAD, maxX), y: clamp(Math.max(visT, rawBB.y + INNER), PAD, maxY) },
+        { x: clamp(Math.min(visR - tw, rawBB.x + rawBB.w - INNER - tw), PAD, maxX), y: clamp(Math.max(visT, rawBB.y + INNER), PAD, maxY) },
+        { x: clamp((vw - tw) / 2, PAD, maxX), y: clamp((vh - th) / 2, PAD, maxY) },
+      ];
+      for (var ii = 0; ii < innerCandidates.length; ii++) {
+        if (!hitsHandle(innerCandidates[ii].x, innerCandidates[ii].y, 18)) {
+          chosen = innerCandidates[ii];
+          break;
+        }
+      }
+      if (!chosen) {
+        for (var ij = 0; ij < innerCandidates.length; ij++) {
+          if (!hitsHandle(innerCandidates[ij].x, innerCandidates[ij].y, 7)) {
+            chosen = innerCandidates[ij];
+            break;
+          }
+        }
+      }
+      if (!chosen) {
+        var bestDist = -1;
+        for (var ik = 0; ik < innerCandidates.length; ik++) {
+          var d = minHandleDist(innerCandidates[ik].x, innerCandidates[ik].y);
+          if (d > bestDist) {
+            bestDist = d;
+            chosen = innerCandidates[ik];
+          }
+        }
+      }
+    }
+
+    var x = clamp(chosen ? chosen.x : xBase, PAD, maxX);
+    var y = clamp(chosen ? chosen.y : (bb.y + 8), PAD, maxY);
     annoToolbarEl.style.left = Math.round(x) + "px";
     annoToolbarEl.style.top = Math.round(y) + "px";
   }
@@ -8885,8 +9330,8 @@
     if (typ === "rect") {
       var W = state.slide.width, H = state.slide.height;
       var w = rectItemW(it), h = rectItemH(it);
-      it.x = clamp(Math.round(it.x + dx), 0, Math.max(0, W - w));
-      it.y = clamp(Math.round(it.y + dy), 0, Math.max(0, H - h));
+      it.x = clamp(Math.round(it.x + dx), 1 - w, W - 1);
+      it.y = clamp(Math.round(it.y + dy), 1 - h, H - 1);
     } else if (typ === "arrow") {
       it.x1 = Math.max(0, Math.round(it.x1 + dx));
       it.y1 = Math.max(0, Math.round(it.y1 + dy));
@@ -8900,6 +9345,7 @@
     }
     redrawAnnoCanvas();
     updateAnnoToolbarPos();
+    syncSaveBtnState();
   }
 
   function onViewerArrowNudge(e) {
@@ -9395,8 +9841,10 @@
         editItem = null;
         state.focusAnno = null;
         editing = false;
+        if (typeof closeAnnoToolbar === "function") closeAnnoToolbar();
         rebuildFlatItems();
         redrawAnnoCanvas();
+        if (typeof syncSaveBtnState === "function") syncSaveBtnState();
         if (annoPanelOpen) renderAnnoPanel(annos);
       })
       .catch(function (e) {
@@ -9416,8 +9864,10 @@
         editItem = null;
         state.focusAnno = null;
         editing = false;
+        if (typeof closeAnnoToolbar === "function") closeAnnoToolbar();
         rebuildFlatItems();
         redrawAnnoCanvas();
+        if (typeof syncSaveBtnState === "function") syncSaveBtnState();
         annoListError = { status: (e && e.status) || 0 };
         // 「显示全部标记」无数据可叠加保持禁用；面板钮放开，用户可打开面板
         // 看到显式错误并重试（修复前按钮永禁用 + 面板显示「暂无标注」）
@@ -9526,7 +9976,12 @@
             closeAnnoToolbar();
           }
         }
-        if (editItem && flatItems.indexOf(editItem) < 0) { editItem = null; editing = false; }
+        if (editItem && flatItems.indexOf(editItem) < 0) {
+          editItem = null;
+          editing = false;
+          if (typeof closeAnnoToolbar === "function") closeAnnoToolbar();
+        }
+        if (typeof syncSaveBtnState === "function") syncSaveBtnState();
         // focusAnno 引用失效（flatItems 重建）→ 清空，恢复显示全部
         if (state.focusAnno && flatItems.indexOf(state.focusAnno) < 0) { state.focusAnno = null; }
         // 面板已开着：随数据刷新重渲——乐观更新（如删除）只画到刷新落地为
@@ -9951,7 +10406,8 @@
   // 还会覆盖 state.roi 破坏 ROI 模式选区）。改为复用既有的"选中态高亮"：
   // 被 editItem 选中的标注在 redrawAnnoCanvas/drawAnnoItem 中以蓝色描边。
   function jumpToAnno(it) {
-    if (!state.slide || !viewer || !viewer.viewport) return;
+    if (!it || !state.slide || !viewer || !viewer.viewport) return null;
+    if (!itemBelongsToCurrentSlide(it)) return null;
     var typ = it.type || "rect";
     var x, y, side;
     if (typ === "arrow") {
@@ -9984,9 +10440,10 @@
       syncAnnoAllBtns();
     }
     var match = null;
-    var items = flatAnnoItems();
+    var items = currentAnnotationsSlide === state.slide ? flatAnnoItems() : [];
     for (var i = 0; i < items.length; i++) {
       var f = items[i];
+      if (!itemBelongsToCurrentSlide(f)) continue;
       if (f.token === it.token && Number(f.ts) === Number(it.ts) &&
           (f.type || "rect") === (it.type || "rect")) { match = f; break; }
     }
@@ -9997,6 +10454,7 @@
       closeEditCard();      // 不弹编辑卡（仅点击行，非"编辑"按钮）
       openAnnoToolbar();
       redrawAnnoCanvas();
+      syncSaveBtnState();
     }
     return match;           // 供 jumpAndEditAnno 复用匹配结果
   }
@@ -10094,8 +10552,8 @@
     var typ = it.type || "rect";
     var g = {};
     if (typ === "rect") {
-      g.x = Math.max(0, Math.round(it.x));
-      g.y = Math.max(0, Math.round(it.y));
+      g.x = Math.round(it.x);
+      g.y = Math.round(it.y);
       g.w = clamp(Math.round(rectItemW(it)), 1, RECT_MAX_SIDE_PX);
       g.h = clamp(Math.round(rectItemH(it)), 1, RECT_MAX_SIDE_PX);
     } else if (typ === "arrow") {
@@ -10181,6 +10639,7 @@
         editBeforeSnapshot = null;
         closeAnnoToolbar();
         closeEditCard();
+        syncSaveBtnState();
         refreshCurrentAnnotations();
         loadAnnotationsIndex().then(function () {
           renderFolderBrowser();
@@ -10198,6 +10657,7 @@
           editBeforeSnapshot = null;
           closeAnnoToolbar();
           closeEditCard();
+          syncSaveBtnState();
           refreshCurrentAnnotations();
         } else if (e && e.conflict) {
           // revision_conflict：保留本地修改草稿（编辑卡与本地几何不动），
@@ -10218,7 +10678,9 @@
   function cancelAdminEdit(it) {
     editItem = null;
     editing = false;
+    closeAnnoToolbar();
     closeEditCard();
+    syncSaveBtnState();
     refreshCurrentAnnotations();
   }
 
@@ -10288,7 +10750,9 @@
            (editItem.type || "rect") === (it.type || "rect")))) {
         editItem = null;
         editing = false;
+        closeAnnoToolbar();
         closeEditCard();
+        syncSaveBtnState();
       }
       // focusAnno 若指向被删项（按引用或 token+ts+type 判定）→ 清空恢复显示全部
       if (state.focusAnno && (state.focusAnno === it ||
@@ -15311,10 +15775,14 @@
     ensurePopInBody(pop);
     var r = btn.getBoundingClientRect();
     if (!r) return;
-    var pw = pop.offsetWidth || 0;
-    var ph = pop.offsetHeight || 0;
     var vw = window.innerWidth || 1024;
     var vh = window.innerHeight || 768;
+    // 窄屏（如 390px）先限制最大宽度再测折行后的宽高，防止右侧溢出视口
+    if (pop.style) {
+      pop.style.maxWidth = Math.max(120, vw - 16) + "px";
+    }
+    var pw = pop.offsetWidth || 0;
+    var ph = pop.offsetHeight || 0;
     var left = r.right - pw;
     if (left < 8) left = 8;
     if (left + pw > vw - 8) left = vw - 8 - pw;
@@ -16182,7 +16650,7 @@
     els.rotateBtn.addEventListener("click", rotate);
     els.flipBtn.addEventListener("click", flip);
     els.resetBtn.addEventListener("click", reset);
-    els.saveBtn.addEventListener("click", saveCrop);
+    els.saveBtn.addEventListener("click", function () { saveCrop(); });
     els.saveAnnoBtn.addEventListener("click", saveAnno);
     els.mppSetBtn.addEventListener("click", setMpp);
     els.mppInput.addEventListener("keydown", function (e) { if (e.key === "Enter") setMpp(); });
@@ -16228,6 +16696,7 @@
     if (els.annoAllToggle) els.annoAllToggle.addEventListener("click", toggleAnnoAll);
     if (els.annoExportBtn) els.annoExportBtn.addEventListener("click", exportAnnotations);
     syncAnnoExportBtn();
+    syncSaveBtnState();
     els.annoArrowBtn.addEventListener("click", function () { toggleDrawMode("arrow"); });
     els.annoFreeBtn.addEventListener("click", function () { toggleDrawMode("freehand"); });
     // 升级 C：单一矩形入口 + 紧凑设置区（旧 6/6.5 分段/滑块已移除）
@@ -17095,6 +17564,15 @@
     if (!it) return null;
     var bbox = annoItemBbox(it);
     if (!bbox) return null;
+    var sw = state.slide ? Number(state.slide.width) : 0;
+    var sh = state.slide ? Number(state.slide.height) : 0;
+    if (sw > 0 && sh > 0) {
+      // 超框矩形加入 AI 对话时，冻结 bbox 自动裁剪为与切片的交集，保证服务端
+      // _verify_snapshot_context / _validate_ai_viewport 严格图内校验通过；
+      // 标注原始 geometry / note / label 保持完整。
+      bbox = intersectRectWithSlide(bbox, sw, sh);
+      if (!bbox) return null;
+    }
     var geom = null;
     try { geom = snapshotGeom(it); } catch (e) { geom = null; }
     return {
@@ -17119,20 +17597,24 @@
   }
 
   // 未保存候选框 → ROI 附件载荷（ROI 附件 2026-10-18）。点击「✨ 加入 AI
-  // 对话」的时刻冻结：level-0 bbox 取自当前草稿 state.roi（取整、必须为正），
-  // 切片身份（slide_id + name 快照）、倍率与 render context 同一刻取值。
-  // 绝不伪造 annotation_id/revision，也不悄悄落库——发送后由 PT 网关按
-  // kind=roi 白名单重建（只认 bbox/render_context，不查任何标注）。
+  // 对话」的时刻冻结：level-0 bbox 取自当前草稿 state.roi（超框时自动裁剪为
+  // 与切片的交集），切片身份（slide_id + name 快照）、倍率与 render context
+  // 同一刻取值。绝不伪造 annotation_id/revision，也不悄悄落库——发送后由 PT
+  // 网关按 kind=roi 白名单重建（只认 bbox/render_context，不查任何标注）。
   // 此后草稿继续移动/缩放、或保存成标记，都不影响已冻结的附件载荷
   // （冻结的是独立对象；保存后的标记要加入对话走 marker 入口重新冻结）。
-  // 无有效草稿（非矩形工具 / 宽高 ≤ 0 / 数值非法）→ null，调用方给明确提示。
+  // 无有效草稿（非矩形工具 / 宽高 ≤ 0 / 数值非法 / 与切片无交集）→ null。
   function freezeDraftAttachPayload() {
     if (!rectToolActive() || !(state.roi.w > 0) || !(state.roi.h > 0)) return null;
     var x = Math.round(Number(state.roi.x)), y = Math.round(Number(state.roi.y));
     var w = Math.round(Number(state.roi.w)), h = Math.round(Number(state.roi.h));
     if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h) ||
         w <= 0 || h <= 0) return null;
-    var bbox = { x: x, y: y, w: w, h: h };
+    var rawBbox = { x: x, y: y, w: w, h: h };
+    var sw = state.slide ? Number(state.slide.width) : 0;
+    var sh = state.slide ? Number(state.slide.height) : 0;
+    var bbox = (sw > 0 && sh > 0) ? intersectRectWithSlide(rawBbox, sw, sh) : rawBbox;
+    if (!bbox) return null;
     return {
       kind: "roi",
       slide_id: (state.slide && state.slide.id) || null,
@@ -17464,6 +17946,22 @@
       setMpp: setMpp,
       saveAnno: saveAnno,
       slideMetaTags: slideMetaTags,
+      buildEditGeom: buildEditGeom,
+      kbNudge: kbNudge,
+      freezeMarkerAttachPayload: freezeMarkerAttachPayload,
+      freezeDraftAttachPayload: freezeDraftAttachPayload,
+      isRectOutOfBounds: isRectOutOfBounds,
+      intersectRectWithSlide: intersectRectWithSlide,
+      syncSaveBtnState: syncSaveBtnState,
+      getExportableRectTarget: getExportableRectTarget,
+      saveCrop: saveCrop,
+      selectEditItem: selectEditItem,
+      clearEditItem: clearEditItem,
+      jumpToAnno: jumpToAnno,
+      deleteAnnoItem: deleteAnnoItem,
+      discardRectDraft: discardRectDraft,
+      exitRoi: exitRoi,
+      enterNoSlideUiState: enterNoSlideUiState,
     };
   }
 
@@ -17479,6 +17977,12 @@
       var stage = entry.stage;
       if (stage) inlineRowSetStage(entry, stage.key, stage.frac, stage.note, stage.indeterminate);
     });
+    try {
+      updateRoiBoxLabel();
+      updateRoiSummary();
+      syncSaveBtnState();
+      if (annoToolbarEl && !annoToolbarEl.hidden) renderAnnoToolbar();
+    } catch (e) {}
     try {
       // 文件夹浏览器 / 分享列表（只要数据已加载就重渲）
       renderFolderBrowser();

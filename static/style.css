@@ -427,11 +427,17 @@ button {
   border-radius: 10px;
   box-shadow: var(--shadow-float);
   padding: 10px 12px;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
 }
 .toolbar-pop[hidden] { display: none !important; }
 
-/* 矩形尺寸 popover：沿用原设置区内部排版（宽/高/单位/锁比例/预设） */
-.roi-settings.toolbar-pop { display: inline-flex; }
+/* 矩形尺寸 popover：沿用原设置区内部排版（宽/高/单位/锁比例/预设），窄屏允许换行防溢出 */
+.roi-settings.toolbar-pop {
+  display: inline-flex;
+  flex-wrap: wrap;
+  max-width: calc(100vw - 16px);
+}
 
 /* 矩形尺寸主行摘要（如 6×6 mm）：有选区才显示 */
 .roi-summary {
@@ -447,6 +453,10 @@ button {
   flex-shrink: 0;
 }
 .roi-summary[hidden] { display: none !important; }
+.roi-summary.roi-oob {
+  color: #8a4b00;
+  background: rgba(255, 193, 7, 0.22);
+}
 
 /* 标注选项 popover（标注名称（可选）迁入） */
 .anno-pop { display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
@@ -1562,6 +1572,11 @@ button {
 }
 
 /* ---------- ROI 选区 overlay ---------- */
+/* OSD 旋转/镜像时会给 overlay-wrapper 加 transform 形成独立层叠上下文；
+   显式抬高外层 z-index 到 anno-canvas(5) 之上，确保旋转/镜像下仍接收指针事件 */
+#overlay-wrapper-roi-box {
+  z-index: 6;
+}
 #roi-box {
   position: absolute;
   left: 0; top: 0;
@@ -1606,12 +1621,15 @@ button {
 .roi-rect-btn.active { color: var(--accent); }
 .roi-settings {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 2px 8px;
   border-radius: 9px;
   background: var(--seg-bg, rgba(0,0,0,0.05));
   font-size: 12px;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
 }
 .roi-settings[hidden] { display: none; }
 .roi-set-field { display: inline-flex; align-items: center; gap: 3px; color: var(--text-2, inherit); }
@@ -1654,6 +1672,11 @@ button {
   border-radius: 4px;
   white-space: nowrap;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+#roi-box.roi-oob .roi-label {
+  background: #FFF3CD;
+  color: #7a4200;
+  border: 1px solid rgba(180, 110, 0, 0.35);
 }
 
 /* =========================================================================

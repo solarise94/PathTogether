@@ -240,13 +240,27 @@ def test_api_annotation_v2_and_bounds():
     assert item["w"] == 320 and item["h"] == 170
     assert item["geometry_version"] == 2
 
-    # 出界（x+w>1000）→ 400，不静默裁剪
+    # 部分超框（x+w>1000，与切片有交集）→ 人工矩形允许 200（不自动裁剪）
     r2 = c.post("/api/annotation", json={
         "slide": "demo.svs", "type": "rect", "label": "L",
         "x": 900, "y": 100, "w": 320, "h": 170,
     })
-    assert r2.status_code == 400
-    assert "不自动裁剪" in r2.get_json()["error"]
+    assert r2.status_code == 200, r2.get_data(as_text=True)
+    aid2 = r2.get_json()["annotation_id"]
+    roi2 = share_store.get_roi_by_annotation_id(aid2)
+    assert (roi2["x"], roi2["y"], roi2["w"], roi2["h"]) == (900, 100, 320, 170)
+
+    # 完全脱离切片（无交集）→ 400 拒绝
+    for bad_rect in (
+        {"x": 1000, "y": 100, "w": 320, "h": 170},   # 右侧完全脱离
+        {"x": -320, "y": 100, "w": 320, "h": 170},   # 左侧完全脱离（x+w==0）
+        {"x": 100, "y": 800, "w": 320, "h": 170},    # 下侧完全脱离
+        {"x": 100, "y": -170, "w": 320, "h": 170},   # 上侧完全脱离（y+h==0）
+    ):
+        rj = c.post("/api/annotation", json=dict(
+            {"slide": "demo.svs", "type": "rect", "label": "L"}, **bad_rect))
+        assert rj.status_code == 400, (bad_rect, rj.get_data(as_text=True))
+        assert "无有效交集" in rj.get_json()["error"]
 
     # 只给 w → 400
     r3 = c.post("/api/annotation", json={
@@ -325,10 +339,25 @@ def test_api_patch_v2_geom_with_cas():
                        "expected_revision": 1})
     assert r3.status_code == 409
     assert r3.get_json()["current_revision"] == 2
-    # 出界编辑 → 400
+    # 部分超框编辑 → 200（保留真实坐标，不静默裁剪）
     r4 = c.patch("/api/annotation/admin/%d" % idx,
                  json={"geom": {"x": 900, "y": 700, "w": 300, "h": 150}})
-    assert r4.status_code == 400
+    assert r4.status_code == 200, r4.get_data(as_text=True)
+    # 完全脱离切片编辑 → 400（index 路由与 by-id 路由一致）
+    r5 = c.patch("/api/annotation/admin/%d" % idx,
+                 json={"geom": {"x": 1000, "y": 700, "w": 300, "h": 150}})
+    assert r5.status_code == 400
+    aid = r.get_json()["annotation_id"]
+    r6 = c.patch("/api/annotation/id/%s" % aid,
+                 json={"geom": {"x": -400, "y": 100, "w": 300, "h": 150}})
+    assert r6.status_code == 400
+    assert "无有效交集" in r6.get_json()["error"]
+    # by-id 路由允许负坐标部分超框更新
+    r7 = c.patch("/api/annotation/id/%s" % aid,
+                 json={"geom": {"x": -50, "y": -20, "w": 300, "h": 150}})
+    assert r7.status_code == 200, r7.get_data(as_text=True)
+    cur = share_store.get_roi_by_annotation_id(aid)
+    assert (cur["x"], cur["y"], cur["w"], cur["h"]) == (-50, -20, 300, 150)
 
 
 def test_create_6mm_square_at_0253_mpp_allowed_and_export_budgeted(monkeypatch):
@@ -541,17 +570,27 @@ def test_main_crop_wh_exact_output_and_guards(monkeypatch):
         img = Image.open(io.BytesIO(r.get_data()))
         assert img.size == (320, 170)  # 精确等于合法 w/h
         assert "320x170px" in r.headers.get("Content-Disposition", "")
-        # 出界 w/h → 400（不 clamp）
+        # 部分超框 w/h → 200，输出完整 w×h 并补白底
         r2 = c.get("/api/slide/demo.svs/crop?x=1800&y=0&w=320&h=170")
-        assert r2.status_code == 400
+        assert r2.status_code == 200, r2.get_data(as_text=True)
+        img2 = Image.open(io.BytesIO(r2.get_data()))
+        assert img2.size == (320, 170)
+        assert img2.getpixel((199, 10)) == (200, 30, 30)   # 图内交集
+        assert img2.getpixel((200, 10)) == (255, 255, 255) # 右侧超框补白底
+        # 完全脱离切片 → 400
+        r2b = c.get("/api/slide/demo.svs/crop?x=2000&y=0&w=320&h=170")
+        assert r2b.status_code == 400
         # size 与 w/h 混用 → 400
         r3 = c.get("/api/slide/demo.svs/crop?x=0&y=0&size=100&w=320&h=170")
         assert r3.status_code == 400
-        # 旧 size 兼容分支仍走 clamp 正方形
+        # 旧 size 兼容分支统一补白底输出完整正方形（不缩水）
         r4 = c.get("/api/slide/demo.svs/crop?x=1900&y=1400&size=300")
-        assert r4.status_code == 200
+        assert r4.status_code == 200, r4.get_data(as_text=True)
         img4 = Image.open(io.BytesIO(r4.get_data()))
-        assert img4.size == (100, 100)  # clamp 到边界（2000-1900=100）
+        assert img4.size == (300, 300)
+        assert img4.getpixel((99, 99)) == (200, 30, 30)
+        assert img4.getpixel((100, 99)) == (255, 255, 255)
+        assert img4.getpixel((99, 100)) == (255, 255, 255)
 
 
 def test_main_crop_wh_pixel_budget_real_wh(monkeypatch):
@@ -586,15 +625,26 @@ def test_share_crop_wh_exact_and_not_roi_sizes_bound(monkeypatch):
         img = Image.open(io.BytesIO(r.get_data()))
         assert img.size == (640, 400)
         assert "640x400px" in r.headers.get("Content-Disposition", "")
-        # 出界拒绝
+        # 部分超框 → 200 补白底输出完整 w×h
         r2 = sc.get("/s/%s/api/slide/demo.svs/crop?x=1500&y=0&w=640&h=400" % tok)
-        assert r2.status_code == 400
+        assert r2.status_code == 200, r2.get_data(as_text=True)
+        img2 = Image.open(io.BytesIO(r2.get_data()))
+        assert img2.size == (640, 400)
+        assert img2.getpixel((499, 10)) == (200, 30, 30)
+        assert img2.getpixel((500, 10)) == (255, 255, 255)
+        # 完全脱离切片 → 400
+        r2b = sc.get("/s/%s/api/slide/demo.svs/crop?x=2000&y=0&w=640&h=400" % tok)
+        assert r2b.status_code == 400
         # 混用冲突
         r3 = sc.get("/s/%s/api/slide/demo.svs/crop?x=0&y=0&size=100&w=64&h=40" % tok)
         assert r3.status_code == 400
-        # 旧 size 兼容
-        r4 = sc.get("/s/%s/api/slide/demo.svs/crop?x=0&y=0&size=50" % tok)
+        # 旧 size 兼容（含负坐标超框补白底）
+        r4 = sc.get("/s/%s/api/slide/demo.svs/crop?x=-10&y=-5&size=50" % tok)
         assert r4.status_code == 200
+        img4 = Image.open(io.BytesIO(r4.get_data()))
+        assert img4.size == (50, 50)
+        assert img4.getpixel((0, 0)) == (255, 255, 255)
+        assert img4.getpixel((10, 5)) == (200, 30, 30)
 
 
 # =========================================================================== #

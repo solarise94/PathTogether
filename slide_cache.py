@@ -148,6 +148,15 @@ def _make_pair(path, generation):
     return {"osr": osr, "dz": dz, "gen": generation}
 
 
+def _normalize_cache_key(name, path) -> str:
+    """确保缓存键稳定且非空：name 为 None 或空白时回落为规范化绝对路径，防多资产串用。"""
+    if isinstance(name, str) and name.strip():
+        return name
+    if path is not None:
+        return os.path.abspath(os.fspath(path))
+    raise ValueError("slide_cache 缺少有效的缓存键与路径")
+
+
 def _new_entry(name, path):
     """创建空句柄池 entry（初始不含任何打开句柄，首次借用时惰性创建）。
 
@@ -157,7 +166,9 @@ def _new_entry(name, path):
     普通图片（按路径后缀 ``slide_io.is_raster_ext`` 识别）：``raster=True``，
     信号量/池上限取 1（§4.6 单解码句柄）；其余格式保持 SLIDE_HANDLE_POOL。
     """
-    is_raster = slide_io.is_raster_ext(name)
+    is_raster = slide_io.is_raster_ext(name) or (
+        path is not None and slide_io.is_raster_ext(os.fspath(path))
+    )
     return {
         "name": name,
         "path": path,
@@ -214,25 +225,27 @@ def get_slide(name, path):
 
     普通图片条目：命中即刷新 LRU recency；新建后惰性触发 LRU 淘汰
     （超 ``RASTER_CACHE_MAX_ENTRIES`` 时关掉最久未用条目，见模块 docstring）。
+    name 为 None 或空白时自动按规范化绝对路径兜底，避免多张无旧别名切片命中同一槽位。
     """
+    key = _normalize_cache_key(name, path)
     with _cache_lock:
-        entry = _slide_cache.get(name)
+        entry = _slide_cache.get(key)
         if entry is not None:
             if entry.get("raster"):
-                _touch_raster_locked(name)
+                _touch_raster_locked(key)
             return entry
     # 缓存未命中：创建空 entry（不在全局锁内，避免阻塞其他切片）
-    entry = _new_entry(name, path)
+    entry = _new_entry(key, path)
     with _cache_lock:
-        existing = _slide_cache.get(name)
+        existing = _slide_cache.get(key)
         if existing is not None:
             if existing.get("raster"):
-                _touch_raster_locked(name)
+                _touch_raster_locked(key)
             return existing
-        _slide_cache[name] = entry
+        _slide_cache[key] = entry
         victims = []
         if entry["raster"]:
-            _raster_lru[name] = None
+            _raster_lru[key] = None
             victims = _pop_raster_victims_locked()
     for victim in victims:
         _retire_victim_entry(victim)
@@ -368,6 +381,8 @@ def evict(name):
     跨进程（share_server 不 evict）由 borrow_pair 的签名检查兜底换代。
     在途句柄通过换代标记在归还时关闭。普通图片条目同时移出 LRU。
     """
+    if not isinstance(name, str) or not name.strip():
+        return
     with _cache_lock:
         entry = _slide_cache.pop(name, None)
         _raster_lru.pop(name, None)
@@ -405,10 +420,11 @@ def cached_read_metadata(name, path, read_meta_fn):
     仍变化 → ``SlideFileChanged``。缓存键为 FileSignature（含 inode，同名
     replace 即使 mtime 相同也不命中）。
     """
+    key = _normalize_cache_key(name, path)
     sig = signature_of(path)
     if sig is not None:
         with _info_cache_lock:
-            hit = _info_cache.get(name)
+            hit = _info_cache.get(key)
             if hit is not None and hit[0] == sig:
                 return hit[1]
     for _attempt in (0, 1):
@@ -416,8 +432,8 @@ def cached_read_metadata(name, path, read_meta_fn):
         sig_after = signature_of(path)
         if sig_after is not None and sig_after == sig:
             with _info_cache_lock:
-                _info_cache[name] = (sig_after, meta)
+                _info_cache[key] = (sig_after, meta)
             return meta
         # 读取期间文件被替换：以读后签名为准重读一次
         sig = sig_after
-    raise SlideFileChanged("读取期间切片文件被连续替换：%s" % name)
+    raise SlideFileChanged("读取期间切片文件被连续替换：%s" % key)

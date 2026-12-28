@@ -225,22 +225,22 @@ def _validate_rect_geometry(geom):
       - size_mm：展示值，非权威；非正方形 v2 一律 0.0（不得用单值冒充宽高）。
     返回归一化 dict；校验失败抛 ValueError。
     """
+    for _k in ("x", "y", "w", "h", "side_px"):
+        if _k in geom and geom[_k] is None:
+            raise ValueError("几何参数需为数值（%s=%r 非法）" % (_k, geom[_k]))
     x = _int_px(geom.get("x"), "x")
     y = _int_px(geom.get("y"), "y")
-    if x < 0 or y < 0:
-        raise ValueError("坐标需 ≥0")
 
-    w_raw = geom.get("w")
-    h_raw = geom.get("h")
-    side_raw = geom.get("side_px")
-    has_pair = w_raw is not None or h_raw is not None
-    has_side = side_raw is not None
+    has_w = "w" in geom
+    has_h = "h" in geom
+    has_pair = has_w or has_h
+    has_side = "side_px" in geom
 
     if has_pair:
-        if w_raw is None or h_raw is None:
+        if not (has_w and has_h):
             raise ValueError("w/h 需成对提供（升级 C 矩形契约）")
-        w = _int_px(w_raw, "w")
-        h = _int_px(h_raw, "h")
+        w = _int_px(geom["w"], "w")
+        h = _int_px(geom["h"], "h")
         if w < 1 or h < 1 or w > RECT_MAX_SIDE_PX or h > RECT_MAX_SIDE_PX:
             raise ValueError(
                 "w/h 需在 1~%d 之间" % RECT_MAX_SIDE_PX)
@@ -250,13 +250,15 @@ def _validate_rect_geometry(geom):
             "geometry_version": GEOMETRY_VERSION,
         }
         if has_side:
-            side_check = _int_px(side_raw, "side_px")
+            side_check = _int_px(geom["side_px"], "side_px")
             # v2 与 side_px 同给：仅接受一致正方形的冗余兼容字段
             if not (side_check == w and side_check == h):
                 raise ValueError("side_px 与 w/h 冲突（矛盾几何）")
             out["side_px"] = side_check  # 正方形保留一致 side_px 兼容字段
         size_mm = geom.get("size_mm")
-        if w == h and _is_finite_num(size_mm):
+        # 各向异性 MPP（mpp_x != mpp_y）下物理正方形预设像素 w != h，允许保留正有限 size_mm，
+        # 绝不伪造 side_px；未提供或非正值则归一化为 0.0。
+        if _is_finite_num(size_mm) and float(size_mm) > 0:
             out["size_mm"] = float(size_mm)
         else:
             out["size_mm"] = 0.0
@@ -265,7 +267,7 @@ def _validate_rect_geometry(geom):
     # v1 兼容：只有 side_px（旧请求）→ 旧正方形转换
     if not has_side:
         raise ValueError("rect 需成对 w/h（新接口）或 side_px（旧正方形兼容）")
-    side_px = _int_px(side_raw, "side_px")
+    side_px = _int_px(geom["side_px"], "side_px")
     if side_px < 1 or side_px > RECT_MAX_SIDE_PX:
         raise ValueError("side_px 需在 1~%d 之间" % RECT_MAX_SIDE_PX)
     size_mm = geom.get("size_mm")
@@ -335,29 +337,39 @@ def _share_rect_policy(share):
 def _effective_rect_geometry(existing, patch=None):
     """合并既有 rect 与 PATCH geom，返回供策略/边界校验的生效几何 dict。
 
-    - patch 缺省键回落 existing；w/h 按成对校验（只给其一个抛 ValueError）；
+    - patch 缺省键（key not in patch）回落 existing；显式传 None/非法类型一律抛 ValueError；
+    - w/h 按成对校验（只给其一个抛 ValueError）；
     - 旧客户端只给 side_px 编辑 v2 非正方形 → 抛 ValueError（不兼容写）；
     - v1 正方形记录可只给 side_px（旧编辑路径语义保留）。
     返回 {x,y,w,h,geometry_version}（w/h 恒有值；v1 side_px 正方形归一）。
     """
+    if patch is not None and not isinstance(patch, dict):
+        raise ValueError("geom 需为对象")
     ex = existing if isinstance(existing, dict) else {}
     pa = patch if isinstance(patch, dict) else {}
+    for _k in ("x", "y", "w", "h", "side_px"):
+        if _k in pa and pa[_k] is None:
+            raise ValueError("几何参数需为数值（%s=%r 非法）" % (_k, pa[_k]))
     ex_w = ex.get("w")
     ex_h = ex.get("h")
     if ex_w is None and _is_finite_num(ex.get("side_px")):
         ex_w = int(ex["side_px"])
         ex_h = int(ex["side_px"])
-    p_w = pa.get("w")
-    p_h = pa.get("h")
-    p_side = pa.get("side_px")
-    has_pair_patch = p_w is not None or p_h is not None
-    if has_pair_patch and (p_w is None or p_h is None):
+    has_w = "w" in pa
+    has_h = "h" in pa
+    has_side = "side_px" in pa
+    has_pair_patch = has_w or has_h
+    if has_pair_patch and not (has_w and has_h):
         raise ValueError("w/h 需成对提供")
     if has_pair_patch:
-        w = _int_px(p_w, "w")
-        h = _int_px(p_h, "h")
-    elif p_side is not None:
-        side = _int_px(p_side, "side_px")
+        w = _int_px(pa["w"], "w")
+        h = _int_px(pa["h"], "h")
+        if has_side:
+            side_check = _int_px(pa["side_px"], "side_px")
+            if not (side_check == w and side_check == h):
+                raise ValueError("side_px 与 w/h 冲突（矛盾几何）")
+    elif has_side:
+        side = _int_px(pa["side_px"], "side_px")
         # 旧 side_px 编辑：仅对（归一后）正方形记录兼容
         if not (ex_w is not None and ex_h is not None and ex_w == ex_h):
             raise ValueError(
@@ -369,11 +381,19 @@ def _effective_rect_geometry(existing, patch=None):
         h = ex_h
     if not (_is_finite_num(w) and _is_finite_num(h)):
         raise ValueError("缺少可用的矩形几何")
-    x = pa.get("x", ex.get("x"))
-    y = pa.get("y", ex.get("y"))
+    if "x" in pa:
+        x = _int_px(pa["x"], "x")
+    else:
+        x = ex.get("x")
+    if "y" in pa:
+        y = _int_px(pa["y"], "y")
+    else:
+        y = ex.get("y")
+    if not (_is_finite_num(x) and _is_finite_num(y)):
+        raise ValueError("缺少可用的矩形几何")
     out = {
-        "x": int(x) if _is_finite_num(x) else 0,
-        "y": int(y) if _is_finite_num(y) else 0,
+        "x": int(x),
+        "y": int(y),
         "w": int(w),
         "h": int(h),
     }
@@ -383,23 +403,46 @@ def _effective_rect_geometry(existing, patch=None):
     return out
 
 
-def _validate_rect_bounds(x, y, w, h, slide_w, slide_h):
+def _validate_rect_bounds(x, y, w, h, slide_w, slide_h,
+                          allow_partial_oob=False, require_bounds=False):
     """真实切片 level-0 边界校验（§6.2/§6.3-4）。返回 None 或错误 message。
 
-    slide_w/slide_h 为 None（尺寸不可读）时不做包含校验（降级语义与
-    app.py 既有 _validate_annotation_rect 一致）；有限性/范围恒定校验。
+    - ``allow_partial_oob=False``（默认，严格图内）：要求 x>=0, y>=0 且
+      x+w<=slide_w, y+h<=slide_h（AI 标注与旧调用默认不误放宽）；
+    - ``allow_partial_oob=True``（人工矩形允许部分超框）：允许负坐标及
+      右/下边超出切片边界，但要求与切片存在至少 1×1 像素的有效交集
+      （max(0, x) < min(slide_w, x + w) 且 max(0, y) < min(slide_h, y + h)）；
+      完全脱离切片时拒绝。
+    - ``require_bounds=True``（真实切片 fail-closed）：明确存在真实切片资产但
+      无法读出尺寸时拒绝几何写入，防止因按错路径读取而静默跳过边界校验。
+
+    ``require_bounds=False`` 且 slide_w/slide_h 为 None 时不做切片边界包含/
+    交集校验（保留无真实文件的测试桩降级语义）；有限性与单边范围
+    1..RECT_MAX_SIDE_PX 恒定校验。
     """
     if not (_is_finite_num(x) and _is_finite_num(y)
             and _is_finite_num(w) and _is_finite_num(h)):
         return "x/y/w/h 需为有限数值"
-    if x < 0 or y < 0:
+    if not allow_partial_oob and (x < 0 or y < 0):
         return "坐标需 ≥0（x=%s, y=%s）" % (x, y)
     if w < 1 or h < 1 or w > RECT_MAX_SIDE_PX or h > RECT_MAX_SIDE_PX:
         return ("w/h 需在 1~%d 之间（当前 %s×%s）" % (RECT_MAX_SIDE_PX, w, h))
     # 不设 w*h 面积闸：矩形跨度与导出输出限制不是同一件事，创建只受
     # 单边上限 + 切片边界约束；导出预算由 crop_guard 在 crop 请求时强制。
     if slide_w is None or slide_h is None:
+        if require_bounds:
+            return "无法读取切片尺寸，已拒绝标注几何写入"
         return None
+    if allow_partial_oob:
+        ix0 = max(0, x)
+        iy0 = max(0, y)
+        ix1 = min(slide_w, x + w)
+        iy1 = min(slide_h, y + h)
+        if ix0 < ix1 and iy0 < iy1:
+            return None
+        return ("标注矩形完全脱离切片区域（与切片无有效交集），已拒绝："
+                "切片 level-0 尺寸 %s×%s，提交 x=%s, y=%s, w=%s, h=%s。"
+                % (slide_w, slide_h, x, y, w, h))
     overshoot = {}
     if x + w > slide_w:
         overshoot["right"] = x + w - slide_w
@@ -417,6 +460,44 @@ def _validate_rect_bounds(x, y, w, h, slide_w, slide_h):
     return ("标注矩形越出切片边界，已拒绝（不自动裁剪）：%s。切片 level-0 尺寸 "
             "%s×%s，提交 x=%s, y=%s, w=%s, h=%s。"
             % ("；".join(parts), slide_w, slide_h, x, y, w, h))
+
+
+def _validate_non_rect_bounds(typ, geom, slide_w, slide_h,
+                              require_bounds=False):
+    """非矩形标注（arrow / freehand / polygon）的切片 level-0 严格图内校验。
+
+    所有端点/顶点均须满足 0 <= x <= slide_w 且 0 <= y <= slide_h（与 AI 点列
+    边界语义 _validate_annotation_points 一致）。返回 None 表示通过；否则返回
+    中文错误 message。
+    """
+    if typ not in ("arrow", "freehand", "polygon"):
+        return None
+    if slide_w is None or slide_h is None:
+        if require_bounds:
+            return "无法读取切片尺寸，已拒绝标注几何写入"
+        return None
+    if typ == "arrow":
+        for px, py in ((geom.get("x1"), geom.get("y1")),
+                       (geom.get("x2"), geom.get("y2"))):
+            if not (_is_finite_num(px) and _is_finite_num(py)):
+                return "几何参数需为数值"
+            if px < 0 or py < 0 or px > slide_w or py > slide_h:
+                return ("箭头端点越出切片边界，已拒绝（不自动裁剪）：点 (%s, %s)；"
+                        "切片 level-0 尺寸 %s×%s。"
+                        % (px, py, slide_w, slide_h))
+        return None
+    pts = geom.get("points") or []
+    for p in pts:
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            return "points 元素需为 [x,y]"
+        px, py = p[0], p[1]
+        if not (_is_finite_num(px) and _is_finite_num(py)):
+            return "坐标需为数值"
+        if px < 0 or py < 0 or px > slide_w or py > slide_h:
+            return ("描绘点列越出切片边界，已拒绝（不自动裁剪）：点 (%s, %s)；"
+                    "切片 level-0 尺寸 %s×%s。"
+                    % (px, py, slide_w, slide_h))
+    return None
 
 
 def _validate_geom(typ, geom):

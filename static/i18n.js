@@ -957,6 +957,8 @@
       "entry.suite.pt.body": "协作读片平台与插件宿主",
       "entry.suite.dsh.body": "把导航注册为 DSH 高层工具",
       "entry.suite.github": "GitHub →",
+      "entry.footer.friends": "友情链接",
+      "entry.footer.astra": "单细胞与空间转录组分析助手",
       "entry.footer.copy": "© 2026 HistoPilot",
 
       // ---- 注册弹窗（R2 2026-09-19：统一登录/注册弹窗；独立 register 页已删；
@@ -3059,6 +3061,8 @@
       "entry.suite.pt.body": "Collaborative reading platform and plugin host",
       "entry.suite.dsh.body": "Registers navigation as a DSH high-level tool",
       "entry.suite.github": "GitHub →",
+      "entry.footer.friends": "Useful links",
+      "entry.footer.astra": "Single-cell and spatial transcriptomics assistant",
       "entry.footer.copy": "© 2026 HistoPilot",
 
       // ---- Register dialog (R2 2026-09-19: unified login/register dialog;

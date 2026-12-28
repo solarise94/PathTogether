@@ -748,6 +748,34 @@ button:focus-visible {
 }
 .footer-links a:hover { color: var(--text); }
 .footer-links .sep { color: var(--text-3); font-size: 13px; }
+.footer-friends { margin-bottom: 24px; }
+.footer-friends h2 {
+  margin-bottom: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+.footer-friends a {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  max-width: 100%;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13px;
+  text-decoration: none;
+}
+.footer-friends a:hover strong { text-decoration: underline; }
+.footer-friends img {
+  flex: none;
+  border-radius: 8px;
+  background: #f2ebff;
+}
+.footer-friend-description {
+  display: block;
+  color: var(--text-2);
+}
 .footer-copy { font-size: 12px; color: var(--text-3); }
 
 /* =========================================================================

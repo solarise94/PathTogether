@@ -943,6 +943,17 @@ button {
   min-width: 0;
 }
 .upload-item-actions .upload-item-btn { margin-top: 0; }
+.upload-progress-list, .upload-item, #upload-collapsed-rows { min-width: 0; }
+.upload-item-status, .upload-item-bytes { overflow-wrap: anywhere; }
+.upload-item-actions .upload-discard { color: var(--danger); flex-basis: 100%; }
+.upload-item-actions .upload-collapse { color: var(--text-2); box-shadow: none; }
+.upload-progress-list .upload-collapsed-toggle { order: 1; color: var(--accent); }
+#upload-collapsed-rows:not([hidden]) {
+  order: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 /* 行内小按钮（复核 2026-10-22；复核 r3 #4 合并为单条规则）：此前完全无
    样式（浏览器默认外观），主/次动作无法区分。与 .btn.small 同一设计语言
    （--r-btn 圆角、12px、白底描边的次要样式 + --accent 实底的主样式），

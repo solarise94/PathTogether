@@ -304,7 +304,7 @@
     return !!WARN_STATES[state];
   }
 
-  // 终态（不再有继续动作；只剩「删除本地产物」）
+  // 非进行中的终态，允许收起。是否可重传还须检查产物和失败类型。
   var TERMINAL_STATES = {
     done: 1, rejected: 1, convert_failed: 1,
     upload_failed: 1, cancelled: 1,
@@ -417,6 +417,10 @@
     var e = entry || {};
     var err = e.error || {};
     var hasTask = !!(e.uploadJobId || err.ingestionId);
+    if (e.jobId && e.artifactReady === false) return [];
+    if (e.jobId && (e.uploadState === "failed" || e.uploadState === "cancelled")) {
+      return err.code === "validation_failed" ? ["reupload", "support"] : ["reupload"];
+    }
     switch (err.kind) {
       case "part":
       case "network":
@@ -631,6 +635,8 @@
         companionRetry: false, // 装配后 planner 报包不完整：行内重新提供选文件夹
         jobId: fields.jobId || null,
         slideId: null,
+        artifactReady: false,
+        _uploadAttempt: 0,
         uploadJobId: null,
         // upload-resilience：服务端权威续传（入队时从 duplicates 端点得知的
         // 未完成任务）与创建幂等 nonce（每队列条目一次，重试复用）。
@@ -1257,6 +1263,7 @@
         e.conversionCounted = true;
         try { countConversion(conversionFormatOf(e)); } catch (err) { /* */ }
       }
+      e.artifactReady = true;
       e.state = "converted";
       setStage(e, "tools.phase.ready", 1);
       if (ui.buttons) ui.buttons(e);
@@ -1414,10 +1421,16 @@
 
     function startUpload(e) {
       activeUpload = e;
+      e._preparingUpload = false;
+      var attempt = e._uploadAttempt;
       e.state = "uploading";
       if (ui.buttons) ui.buttons(e);
       setStage(e, "upload.inline.stage.queued", null, "", true);
       return acquireUploadLocks(e).then(function (locks) {
+        if (attempt !== e._uploadAttempt) {
+          if (locks.held) locks.release();
+          return;
+        }
         if (!locks.held) {
           if (locks.contended) {
             // 另一标签正在上传/操作同一任务 → 排队等待（不并发，设计 §5）
@@ -1457,6 +1470,9 @@
     }
 
     function runUpload(e) {
+      // 同一行可以立即重传，取消标志会被复位。旧异步回调不能写入新一轮或释放其锁。
+      var attempt = e._uploadAttempt;
+      function stale() { return e.cancelled || attempt !== e._uploadAttempt; }
       // 判别式：**有没有本机转换任务**（jobId）。没有 = 直传条目，门禁只到
       // 「直传口径」（能力 + 账号 + **源文件**大小 + 词表，入队判定已做过），
       // 直接交给 app.js 的直传实现（设计 §5.1：viewable_formats 不适用于直传）。
@@ -1483,14 +1499,15 @@
         if (!identitySettled) {
           holdForIdentity(e);
           return identityReady().then(function () {
-            if (e.cancelled) return null;
+            if (stale()) return null;
             releaseIdentityHold(e);
             return null;
           });
         }
         return Promise.resolve(deps.onArtifact(e, null)).then(function (outcome) {
-          return completeUpload(e, outcome);
+          if (!stale()) return completeUpload(e, outcome);
         }, function (err) {
+          if (stale()) return;
           // 服务端跨账号核对拒绝（P1）：任务未创建，行收口 account_mismatch
           //（重拉身份 + 只认改绑/删除），不走通用失败路径
           if (onAccountMismatch(e, err, null)) return;
@@ -1506,7 +1523,7 @@
         .then(function (j) {
           job = j;
           // 取消边界：读回记录期间被取消 → 不再取产物
-          if (e.cancelled) return null;
+          if (stale()) return null;
           // 归属复核（复核 #2 的上传入口）：记录的归属（进行中的 upload 或
           // pending intent）不是当前账号 → 绝不创建/续传 ingestion，也绝不
           // 改写原记录；行收口为 account_mismatch（只认 rebind/discard）。
@@ -1535,6 +1552,7 @@
           // upload.account 首次写入）只认这个值——绝不在其后的慢操作
           // （artifactView 等）窗口里现读 account() 兜底。
           e.ownerAccount = owner !== null ? owner : cur;
+          e.artifactReady = !!job && (job.state === "ready" || job.state === "exported");
           // 门禁（设计 §5.1）：能力 + 账号 + **最终产物**大小 + viewable_formats
           var gate = entryArtifactGate(e, job);
           if (!gate.ok) {
@@ -1545,12 +1563,15 @@
               __gate: true, code: gate.code, stageKey: gate.stageKey,
             });
           }
+          // 归属核验已通过，但尚未创建远端任务。此时引擎还不能记录取消。
+          e._preparingUpload = e.artifactReady && (!job.upload || !job.upload.ingestionId ||
+            job.upload.state === "cancelled" || job.upload.state === "failed");
           return runner.artifactView(e.jobId);
         })
         .then(function (file) {
           // 取消边界：artifactView 是慢操作（OPFS 大产物视图）；取消后绝不
           // 继续（file 为 null 只会来自上一步的取消短路）
-          if (e.cancelled) return null;
+          if (stale()) return null;
           artifact = file;
           e.artifactSize = file.size;
           e.artifactName = engine && engine.outputFileName
@@ -1559,16 +1580,15 @@
           var cp = (sniff && typeof sniff.classifyFile === "function")
             ? sniff.classifyFile(file) : Promise.resolve(null);
           return Promise.resolve(cp).then(function (prodCls) {
-            e.artifactCls = prodCls || null;
+            if (!stale()) e.artifactCls = prodCls || null;
             return null;
-          }, function () { e.artifactCls = null; return null; });
+          }, function () { if (!stale()) e.artifactCls = null; return null; });
         })
         .then(function () {
           // 取消边界（复核修复的关键一处）：产物嗅探期间被取消 → 绝不进入
           // onArtifact / uploadArtifact（那会 POST /api/ingestions 新建入库，
-          // 行却已是「已取消」）；null 交给 completeUpload 的取消早返回收口
-          // （槽位与产物锁在那一并释放）。
-          if (e.cancelled) return null;
+          // 行却已是「已取消」）。取消路径负责释放旧槽与产物锁。
+          if (stale()) return null;
           if (typeof deps.onArtifact === "function") {
             // app.js 提供上传实现（复用 uploadFileCos 的直传语义与记录适配）
             return deps.onArtifact(e, artifact);
@@ -1576,9 +1596,10 @@
           return uploadArtifact(e, artifact, job);
         })
         .then(function (outcome) {
-          return completeUpload(e, outcome);
+          if (!stale()) return completeUpload(e, outcome);
         })
         .then(null, function (err) {
+          if (stale()) return;
           // 复核 #3：身份未知停车——行已由 holdForIdentity 收口（upload_queued
           // + 停放，身份就绪后 recheckOwnership 重判），不走失败路径
           if (err && err.__identityHold) {
@@ -1678,6 +1699,7 @@
     function failAccountMismatch(e, owner) {
       releaseUploadSlot(e);
       if (e.cancelled) return;
+      e.slideId = null;
       e.accountOwner = ownerLabel(owner);
       e.mode = null;
       e.state = "account_mismatch";
@@ -1695,15 +1717,26 @@
     /// 停在 account_mismatch（不半改绑——记录写失败就不能继续）。
     function rebindAccount(e) {
       var cur = String(account() || "");
+      var reboundJob;
+      var publishedReset;
       var readJob = (e.jobId && runner.getJob)
-        ? Promise.resolve(runner.getJob(e.jobId)).catch(function () { return null; })
+        ? Promise.resolve(runner.getJob(e.jobId))
         : Promise.resolve(null);
       return readJob.then(function (job) {
+        if (e.jobId && !job) throw new Error("missing job");
+        reboundJob = job;
         var up = job && job.upload;
         var it = job && job.intent;
         var writes = [];
-        if (up && up.ingestionId && up.state !== "published" &&
-            up.state !== "failed" && up.state !== "cancelled") {
+        if (up && up.state === "published") {
+          return runner.rebindPublishedJob(e.jobId, cur).then(function (saved) {
+            // 保留 getJob 的产物摘要，原始记录的 result 字段格式不同。
+            publishedReset = Object.assign({}, job, {
+              state: saved.state, intent: saved.intent, upload: saved.upload,
+            });
+          });
+        }
+        if (up && up.ingestionId && up.state !== "failed" && up.state !== "cancelled") {
           var superseded = (up.superseded || []).concat([{
             ingestionId: up.ingestionId,
             account: typeof up.account === "string" ? up.account : "",
@@ -1729,6 +1762,22 @@
         return Promise.all(writes);
       }).then(function () {
         e.accountOwner = null;
+        if (publishedReset || (reboundJob && isSettledUpload(reboundJob.upload))) {
+          // 改绑只确认归属。旧发布结果已解绑，继续上传仍需用户确认。
+          e.parked = true;
+          e.error = null;
+          e.slideId = null;
+          if (publishedReset) {
+            e.viaRestore = true;
+            e.uploadJobId = null;
+            e.idemNonce = null;
+            classifyResumed(e, publishedReset);
+          } else {
+            showSettledUpload(e, reboundJob);
+          }
+          if (ui.buttons) ui.buttons(e);
+          return e;
+        }
         e.hasUpload = false;
         e.uploadState = null;
         e.error = null;
@@ -1785,6 +1834,7 @@
       // 「一辈子 1 个」）。
       releaseUploadSlot(e);
       if (outcome && outcome.cancelled) {
+        e.uploadState = "cancelled";
         e.state = "cancelled";
         setStage(e, "upload.cos.cancelled");
         if (ui.buttons) ui.buttons(e);
@@ -1792,21 +1842,9 @@
         return;
       }
       var body = (outcome && outcome.body) || {};
-      // 多结果（zip）：job 级 slide_id 恒为 NULL（ingestion_store 只给 native
-      // 预分配），服务端把逐 item 结果放在 body.items —— 取首个已发布的
-      // slide_id 作为打开/关联目标（与既有 cosUploadSucceeded 同一口径）。
-      e.slideId = body.slide_id || null;
-      if (!e.slideId && body.items && body.items.length) {
-        for (var i = 0; i < body.items.length; i++) {
-          if (body.items[i] && body.items[i].state === "published") {
-            e.slideId = body.items[i].slide_id || null;
-            break;
-          }
-        }
-      }
-      if (!e.slideId && body.conversion && body.conversion.slide_id) {
-        e.slideId = body.conversion.slide_id;
-      }
+      var uploader = cos && cos.publishedSlideId ? cos : window.HP_COS_UPLOAD;
+      e.slideId = uploader && uploader.publishedSlideId
+        ? uploader.publishedSlideId(body) : body.slide_id || null;
       // 已发布标记：删除本地产物的文案据此说明「平台上的切片不受影响」（§6.3）
       e.uploadState = "published";
       e.state = "done";
@@ -1826,12 +1864,13 @@
     }
 
     function uploadArtifact(e, artifact, job) {
+      var attempt = e._uploadAttempt;
       // 复核 #4：与 app.js 的 uploadEntryArtifact 同口径——建引擎（引擎
       // opts.account 与 storage.save 的 upload.account 都是归属写入）之前
       // 等身份落定；身份未知绝不写空归属。app.js 注入 onArtifact 时本函数
       // 不参与（app.js 侧有自己的身份闸），这里是模块自身兜底的同一保证。
       return identityReady().then(function () {
-        if (e.cancelled) return { cancelled: true };
+        if (e.cancelled || attempt !== e._uploadAttempt) return { cancelled: true };
         var cfg = caps.cosConfig;
         var name = e.artifactName || e.name;
         var declaration = artifactDeclaration(e.artifactCls);
@@ -1864,7 +1903,7 @@
               if (!rec || !rec.job_id) return undefined;
               return runner.setJobUpload(e.jobId, {
                 ingestionId: rec.job_id, filename: name, size: artifact.size,
-                state: "uploading",
+                state: "uploading", slideId: null, error: null, errorDetail: null,
                 confirmedParts: rec.confirmed || [],
                 partDigests: rec.digests || {},
                 digestScheme: rec.digest_scheme || "",
@@ -1883,7 +1922,7 @@
             remove: function (id) {
               return runner.setJobUpload(e.jobId, {
                 ingestionId: id, filename: name, size: artifact.size,
-                state: "cancelled",
+                state: "cancelled", slideId: null, error: null, errorDetail: null,
               });
             },
             readConfirmed: function (id) {
@@ -1906,7 +1945,7 @@
             },
           },
           account: frozenOwner,
-          resumeJobId: (job && job.upload && job.upload.ingestionId &&
+          resumeJobId: (!e._freshUpload && job && job.upload && job.upload.ingestionId &&
                         job.upload.state !== "published" &&
                         job.upload.state !== "failed" &&
                         job.upload.state !== "cancelled")
@@ -1916,6 +1955,7 @@
           retryCompleteOnNetworkError: false,
           useResumeEndpoint: false,
           onEvent: function (ev) {
+            if (attempt !== e._uploadAttempt) return;
             if (ev.type === "progress") {
               setStage(e, "upload.cos.stage.uploading",
                        ev.determinate === false ? null : ev.frac, "", ev.determinate === false);
@@ -1924,6 +1964,7 @@
             } else if (ev.type === "retry") {
               setStage(e, "upload.cos.stage.uploading", null, "upload.cos.retrying", true);
             } else if (ev.type === "created") {
+              e._freshUpload = false;
               e.uploadJobId = ev.jobId;
             }
           },
@@ -2006,7 +2047,12 @@
         return;
       }
       e.state = "upload_failed";
-      setStage(e, failureStageKey(code, detail) || "upload.stage.failed");
+      if (err && err.terminal && e.jobId) {
+        e.uploadState = "failed";
+        setStage(e, "upload.stage.failed", null, failureStageKey(code, detail));
+      } else {
+        setStage(e, failureStageKey(code, detail) || "upload.stage.failed");
+      }
       toast("upload.fail", {
         e: failureStageKey(code, detail)
           ? msgKey(failureStageKey(code, detail)) : (code || "—"),
@@ -2021,7 +2067,7 @@
     /// discard、rebind（归属不符行的显式改绑确认）
     function act(id, action) {
       var e = find(id);
-      if (!e) return null;
+      if (!e || e.discarding) return null;
       // 归属不符的行：磁盘门确认与归属无关，保持拒绝；「继续」先按**当前**
       // 身份重判一次（复核 #3 问题 2——身份就绪/切换后 mismatch 可能已过期；
       // rejudgeMismatch 确属本人才放行，确属他人/身份未知都保持拒绝，复核
@@ -2031,9 +2077,7 @@
           rejudgeMismatch(e);
           return e;
         }
-        if (action === "confirmDisk") {
-          return e;
-        }
+        if (action !== "rebind" && action !== "discard") return e;
       }
       if (action === "continue") {
         e.parked = false;            // 用户显式继续 → 解除停放，允许入队
@@ -2073,6 +2117,7 @@
         return e;
       }
       if (action === "rebind") {
+        if (e.state !== "account_mismatch") return e;
         // 复核 #4：身份未知时空串改绑 = 把归属写成「无归属证据」，之后
         // 他人账号可绕过归属闸无确认续传——拒绝改绑、行保持原状；身份
         // 落定（recheckOwnership 重判 / 再点一次）后再改绑。
@@ -2093,13 +2138,22 @@
         return e;
       }
       if (action === "reupload") {
-        // P2 问题 2：服务器终态后的**显式**重传（唯一权威入口；绝不自动
-        // 重建）。清掉失败任务的任务 id 与「全新上传」标记——直传条目据此
-        // 不带 resumeJobId（不复活旧任务），转换产物经记录终态自然新建。
+        if (e.state !== "upload_failed" && e.state !== "cancelled") return e;
+        if (e.jobId && !e.artifactReady) return e;
+        if (e.state === "cancelled" && !e.jobId) return e;
+        // 0066 排除已取消/失败的任务，但取消可能仍在途。显式新传换键；
+        // 普通创建请求丢响应的重试仍须幂等。
+        if (e.state === "cancelled" || e.uploadState === "failed" ||
+            (e.error && e.error.kind === "terminal")) e.idemNonce = null;
+        e.cancelled = false;
+        e.uploadState = null;
+        e.error = null;
+        e.errorKind = null;
         e.uploadJobId = null;
         e.errorIngestionId = null;
-        // 显式「重新上传」：服务端权威续传候选一并作废（否则会再次复用
-        // 刚被放弃的旧任务）；幂等 nonce 保留（同一条目的创建重试仍幂等）。
+        e._upload = null;
+        e.hasUpload = false;
+        e.resumeKind = "upload";
         e.resumeServerJobId = null;
         e.serverParts = null;
         e._freshUpload = true;
@@ -2180,6 +2234,8 @@
     /// cancelled）不得把已取消行翻回 done/upload_failed。
     function markCancelled(e) {
       var st = e.state;
+      e._uploadAttempt = (e._uploadAttempt || 0) + 1;
+      if (e.artifactReady) e.uploadState = "cancelled";
       e.cancelled = true;
       e.state = "cancelled";
       setStage(e, "upload.cos.cancelled");
@@ -2199,6 +2255,12 @@
       // deps.cancelArtifact(entry) 转达（app.js 侧取消其引擎并 POST /cancel，
       // 返回 cancel 请求的 Promise 供槽位延后释放）。
       if (st === "uploading") {
+        if (e._preparingUpload && !e.uploadJobId && runner.setJobUpload) {
+          // 先排入本地串行写队列，确保早于下一轮重传的首次写入。
+          Promise.resolve(runner.setJobUpload(e.jobId, {
+            state: "cancelled", ingestionId: null, slideId: null, error: null, errorDetail: null,
+          })).catch(function () { toast("upload.inline.err.io", {}, "error"); });
+        }
         if (e._upload && e._upload.cancel) {
           try { p = e._upload.cancel(); } catch (err) { p = null; }
         } else if (typeof deps.cancelArtifact === "function") {
@@ -2317,24 +2379,38 @@
     }
 
     function discard(e) {
-      if (!e.jobId || !runner.discardJob) return Promise.resolve(false);
-      return Promise.resolve(runner.discardJob(e.jobId)).then(function () {
+      if (!e.jobId || !runner.discardJob || e.discarding ||
+          (!isTerminal(e.state) && e.state !== "account_mismatch")) {
+        return Promise.resolve(false);
+      }
+      e.discarding = true;
+      if (ui.buttons) ui.buttons(e);
+      return Promise.resolve().then(function () {
+        return runner.discardJob(e.jobId);
+      }).catch(function (err) {
+        var info = (err && err.error) || {};
+        if (info.code !== "upload_active" || info.lockHeld !== false) throw err;
+        if (!ui.confirmAbandon || !ui.confirmAbandon()) return false;
+        return runner.discardJob(e.jobId, { abandonUpload: true });
+      }).then(function (result) {
+        e.discarding = false;
+        if (result === false) {
+          if (ui.buttons) ui.buttons(e);
+          return false;
+        }
         e.state = "discarded";
+        var at = entries.indexOf(e);
+        if (at >= 0) entries.splice(at, 1);
         if (ui.remove) ui.remove(e);
         if (ui.refresh) ui.refresh(e);
         return true;
       }, function (err) {
+        e.discarding = false;
+        if (ui.buttons) ui.buttons(e);
         var info = (err && err.error) || {};
-        if (info.code === "upload_active" && info.lockHeld === false) {
-          // 遗留上传记录且无锁持有者：再确认一次后放弃上传（工具页同一处置）
-          return Promise.resolve(runner.discardJob(e.jobId, { abandonUpload: true }))
-            .then(function () {
-              e.state = "discarded";
-              if (ui.remove) ui.remove(e);
-              if (ui.refresh) ui.refresh(e);
-              return true;
-            }, function () { return false; });
-        }
+        toast(info.cleanupPending ? "upload.inline.discard.pending" :
+          info.code === "upload_active" ? "upload.inline.discard.busy" :
+          "upload.inline.discard.failed", {}, "error");
         return false;
       });
     }
@@ -2356,7 +2432,8 @@
       var inflight = !!(up && up.ingestionId &&
         up.state !== "published" && up.state !== "failed" &&
         up.state !== "cancelled");
-      if (inflight && up.account) return String(up.account);
+      // 旧版可能只改绑了 intent，已发布切片的归属以实际上传账号为准。
+      if (up && (inflight || up.state === "published") && up.account) return String(up.account);
       if (!inflight && it && it.state === "pending" && it.account) {
         return String(it.account);
       }
@@ -2417,34 +2494,58 @@
             if (ui.buttons) ui.buttons(e);
             made.push(e);
           });
+          if (ui.restored) ui.restored(jobs || []);
           if (ui.refresh) ui.refresh(null);
           return made;
         }, function () { return []; });
       });
     }
 
-    /// 恢复行的分类（restore 与 recheckOwnership/rejudgeMismatch 共用）：
-    /// 暂存 resumeKind（归属不符的行在显式改绑后按同一分类继续，rebind 不
-    /// 重新 listJobs，避免与已有行重复），再按归属与记录状态收口。
-    /// 复核 #3 问题 2：当前身份未知（空串）≠ 他人——绝不判 account_mismatch；
-    /// 记录确有归属时行挂 _identityPending，由 recheckOwnership() 在身份
-    /// 就绪后重判（app.js 在 /api/auth/info 返回或账号变化时调用）。
+    function isSettledUpload(up) {
+      return up && (up.state === "published" || up.state === "cancelled" ||
+                    up.state === "failed");
+    }
+
+    function showSettledUpload(e, job) {
+      var up = job.upload;
+      e.mode = null;
+      e.artifactReady = job.state === "ready" || job.state === "exported";
+      e.resumeKind = up.state;
+      e.uploadState = up.state;
+      e.slideId = null;
+      if (up.state === "published") {
+        var cur = String(account() || "");
+        if (!up.account || String(up.account) === cur) e.slideId = up.slideId || null;
+        e.state = "done";
+        setStage(e, "upload.stage.done", 1);
+      } else if (up.state === "cancelled") {
+        e.state = "cancelled";
+        setStage(e, "upload.cos.cancelled");
+      } else {
+        e.state = "upload_failed";
+        markError(e, up.error || "upload_failed", up.errorDetail, {});
+        e.error.kind = "terminal";
+        setStage(e, "upload.stage.failed", null, failureStageKey(up.error, up.errorDetail));
+      }
+    }
+
+    /// 恢复和身份重判共用。先核验归属，通过后才显示切片入口。
     function classifyResumed(e, job) {
       var intent = job && job.intent;
-      var hasSettledUpload = job.upload && (job.upload.state === "published" ||
-        job.upload.state === "failed" || job.upload.state === "cancelled");
-      var unfinished = job.state === "prepared" || job.state === "planned" ||
-        job.state === "paused" || job.state === "failed" ||
-        ((job.state === "ready" || job.state === "exported") &&
-         !hasSettledUpload);
       e.hasUpload = !!(job.upload && job.upload.ingestionId);
       e.uploadState = (job.upload && job.upload.state) || null;
-      // 先算「本来的」分类并暂存。
-      if (job.state === "failed") {
+      e.artifactReady = job.state === "ready" || job.state === "exported";
+      e.artifactSize = (job.result && job.result.outputBytes) || (job.upload && job.upload.size) || 0;
+      if (isSettledUpload(job.upload)) {
+        e.resumeKind = job.upload.state;
+      } else if (!e.artifactReady && intent && intent.state === "revoked" &&
+                 job.upload && job.upload.state === null) {
+        e.resumeKind = "settled";
+      } else if (job.state === "failed") {
         e.resumeKind = "reselect";
-      } else if (unfinished && (job.state === "ready" || job.state === "exported")) {
+      } else if (e.artifactReady) {
         e.resumeKind = "upload";
-      } else if (unfinished) {
+      } else if (["prepared", "planned", "paused"].indexOf(job.state) >= 0) {
         e.resumeKind = "convert";
         e.resumeMode = job.nextAction === "resume" ? "resume" : "start";
       } else {
@@ -2472,7 +2573,9 @@
       if (cur === "" && recordOwner(job) !== null) {
         e._identityPending = true;
       }
-      if (job.state === "failed") {
+      if (isSettledUpload(job.upload)) {
+        showSettledUpload(e, job);
+      } else if (e.resumeKind === "reselect") {
         // 非 bundle 的 failed 记录 reusable=false：startJob(null) 必抛
         // 「缺少输入文件」；bundle 记录虽可复用，但「失败后直接重跑」
         // 不是用户可预期的动作。两者统一给「重新开始转换（重新选择
@@ -2481,12 +2584,12 @@
         e.state = "convert_failed";
         markError(e, "resume_refused", "job_failed", {});
         setStage(e, "upload.inline.stage.convertFailed");
-      } else if (unfinished && (job.state === "ready" || job.state === "exported")) {
+      } else if (e.resumeKind === "upload") {
         // 产物已就绪 → 用户点「继续」后直接「继续上传」（跳过转换）
         e.mode = null;
         e.state = "upload_queued";
         setStage(e, "upload.inline.stage.resumable");
-      } else if (unfinished) {
+      } else if (e.resumeKind === "convert") {
         // 运行器给的 nextAction 决定 resume / start（设计 §6.2 第 3 点）
         e.mode = job.nextAction === "resume" ? "resume" : "start";
         e.state = "convert_queued";
@@ -2526,7 +2629,7 @@
     }
 
     /// 复核 #3 问题 2：身份就绪/变化后的归属重判入口（app.js 在
-    /// /api/auth/info 返回或账号变化时调用）。三类行：
+    /// /api/auth/info 返回或账号变化时调用）。已发布行也要重判切片入口：
     ///   _identityPending   恢复分类时身份未知 → 按当前身份重判
     ///   _identityHold      上传入口因身份未知停车 → 本人恢复入队 / 他人 mismatch
     ///   account_mismatch   已判他人的行 → 身份变化后可能已属本人 → 复位重判
@@ -2546,6 +2649,7 @@
           if (!e || e.cancelled) continue;
           if (e._identityHold && !e.jobId) { looseHolds.push(e); continue; }
           if (e.jobId && (e._identityPending || e._identityHold ||
+              (e.state === "done" && e.uploadState === "published") ||
               e.state === "account_mismatch")) {
             targets.push(e);
           }
@@ -2570,6 +2674,11 @@
                 failAccountMismatch(e,
                   owner === "" ? owner : (job.intent && job.intent.accountLabel) ||
                   (job.upload && job.upload.accountLabel) || owner);
+                return e;
+              }
+              if (e.state === "done" && job.upload && job.upload.state === "published") {
+                showSettledUpload(e, job);
+                if (ui.buttons) ui.buttons(e);
                 return e;
               }
               if (e.state === "account_mismatch") {

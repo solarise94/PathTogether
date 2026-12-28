@@ -153,7 +153,9 @@ describe("workbench inline conversion beacon", () => {
 	it("app.js wires the callback and index.html cache-busts the changed assets", () => {
 		expect(appSrc).toContain(
 			"reportConversion: window.HP_INLINE_CONVERT.reportConversion,");
-		expect(indexSrc).toContain("/static/upload/inline-convert.js?v=20261110a");
-		expect(indexSrc).toContain("/static/app.js?v=20261110b");
+		for (const asset of ["upload/inline-convert.js", "upload/cos-uploader.js", "app.js", "i18n.js", "style.css"]) {
+			expect(indexSrc).toContain(`/static/${asset}?v=20261214a`);
+		}
+		expect(appSrc).toContain("/static/tools/slide-transform/runner.js?v=20261214a");
 	});
 });

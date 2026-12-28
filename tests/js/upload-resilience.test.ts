@@ -8,7 +8,7 @@
  *   4. 创建幂等键（账号+名+大小+lastModified+nonce；重试复用）；
  *   5. 全部取消 / 单条取消的槽位顺序（先标记、取消往返结束才 pump）。
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -678,6 +678,8 @@ function mkOrchShared(onArtifact: (e: Entry) => Promise<unknown>) {
 		setTimer: (fn: () => void, ms: number) => setTimeout(fn, ms),
 		t: (k: string) => k,
 	});
+	// Node 24 提供真实 Web Locks。模拟上传故意永不完成，结束用例时须释放槽。
+	onTestFinished(() => { orch.cancelAll(); });
 	return { orch, w };
 }
 

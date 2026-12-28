@@ -863,6 +863,34 @@ export class SlideToolsRunner {
     });
   }
 
+  /// 已发布记录改绑只转移本地产物。与 intent 一次落盘，避免新账号
+  /// 读到旧切片。即使产物已不可用也能清除旧关联，不放宽 setJobUpload。
+  async rebindPublishedJob(jobId, account) {
+    return this._serialRecord(async () => {
+      const rec = await this._readJobRecord(jobId);
+      if (!account || rec?.upload?.state !== 'published' ||
+          rec.intent?.channel !== 'workbench-inline') {
+        throw E.stError(E.ERROR_CODES.RESUME_REFUSED, '已发布记录已变化，无法改绑');
+      }
+      const ready = rec.state === 'ready' || rec.state === 'exported';
+      const updatedAt = E.nowIso();
+      const next = {
+        ...rec, updatedAt,
+        intent: {
+          ...rec.intent, account, accountLabel: '', state: ready ? 'pending' : 'revoked',
+          reconfirmedAt: updatedAt, updatedAt,
+        },
+        upload: {
+          ingestionId: null, state: null, confirmedParts: [], slideId: null,
+          error: null, errorDetail: null, account, updatedAt,
+          superseded: rec.upload.superseded || [],
+        },
+      };
+      await this._writeJobRecordNow(jobId, next);
+      return next;
+    });
+  }
+
   /// R1 一键转换并上传（drain 计划 §3.1）：merge `patch` into record.intent —
   /// 页面管理的上传意图（授权账号/目标/状态）。与 upload 记录不同，意图在
   /// **转换开始前**就要落盘（prepared 起），刷新/崩溃后「继续转换并上传」
@@ -896,6 +924,8 @@ export class SlideToolsRunner {
   async discardJob(jobId, opts = {}) {
     return navigator.locks.request(E.uploadLockName(jobId), { ifAvailable: true },
       async (lock) => {
+        // 上传引擎的最后一次写入可能还在队列中。先等它落盘，再判断是否仍在上传。
+        if (lock && this._recordChain) await this._recordChain;
         const rec = await this._readJobRecord(jobId).catch(() => null);
         const up = rec && rec.upload;
         const pending = !!(up && E.UPLOAD_ACTIVE_STATES.includes(up.state));
@@ -904,7 +934,10 @@ export class SlideToolsRunner {
             `上传进行中（${up ? up.state : 'uploading'}），删除会丢失本地产物；请先取消或等待收口`,
             { uploadState: up ? up.state : null, lockHeld: !lock });
         }
-        await this._discardNow(jobId);
+        // 已完成的产物不占用转换 worker，不能等另一任务转换完再删，
+        // 也不能关闭另一任务正在使用的源文件句柄。
+        const finished = rec && (rec.state === 'ready' || rec.state === 'exported');
+        await this._discardNow(jobId, { finished, explicit: true });
       });
   }
 
@@ -921,16 +954,18 @@ export class SlideToolsRunner {
       await this.cancelJob();
       return;
     }
-    await this._request('release-source', {});
-    // bundle jobs: close the staged members' sync handles too — OPFS refuses
-    // to remove entries whose access handles are still open (probe-bundle
-    // leaves them open), and a refused probe must not leave a locked dir
-    await this._request('release-bundle', {}).catch(() => { /* pre-bundle worker */ });
+    if (!opts.finished) {
+      await this._request('release-source', {});
+      // probe-bundle may have left member handles open.
+      await this._request('release-bundle', {}).catch(() => { /* pre-bundle worker */ });
+    }
     const jobs = await this._jobsDir();
     try {
       await E.withRetry(() => E.removeEntryRecursive(jobs, jobId), { attempts: 12, delayMs: 500 });
     } catch (e) {
       await this._addPendingCleanup(jobId, E.errText(e));
+      if (opts.explicit) throw E.stError(E.ERROR_CODES.IO_RECOVERABLE,
+        E.errText(e), { cleanupPending: true });
     }
   }
 

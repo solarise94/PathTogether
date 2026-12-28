@@ -177,9 +177,10 @@ describe("TIFF 厂商分派（OME-TIFF / 转换器 BigTIFF 不是转换输入）
 });
 
 describe("SCN 命名与输出", () => {
-	it("outputFileName 剥掉 .scn 并按 profile 命名", () => {
+	it("outputFileName 剥掉 .scn 并按通道数命名", () => {
+		// SCN 是单幅 RGB：即使走 OME 封装也仍是一个颜色图像，后缀保持 .tif
 		const job = { outputProfile: E.OUTPUT_PROFILES.BF_OME };
-		expect(E.outputFileName("Leica-1.scn", job)).toBe("Leica-1.ome.tif");
+		expect(E.outputFileName("Leica-1.scn", job)).toBe("Leica-1.tif");
 		const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC };
 		expect(E.outputFileName("slide.scn", classic)).toBe("slide.tif");
 	});

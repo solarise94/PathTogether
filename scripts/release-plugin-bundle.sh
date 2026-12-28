@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ===========================================================================
-# release-plugin-bundle.sh —— homePC 插件版本化发布脚本（§16.1 发布底座，PR3b）
+# release-plugin-bundle.sh —— homepc 插件版本化发布脚本（§16.1 发布底座，PR3b）
 #
-# 形态：本脚本在**操作者的工作站**上执行（宿主机），所有对 homePC 的操作都经
-#       `ssh homePC` alias（~/.ssh/config 维护，不硬编码任何公网/LAN IP）；
-#       远程 shell 为 homePC 上的 GNU coreutils 环境（mv -T / ln -sfn 可用）。
+# 形态：本脚本在**操作者的工作站**上执行（宿主机），所有对 homepc 的操作都经
+#       `ssh homepc` alias（~/.ssh/config 维护，不硬编码任何公网/LAN IP）；
+#       远程 shell 为 homepc 上的 GNU coreutils 环境（mv -T / ln -sfn 可用）。
 #       本脚本**不执行** git push、不触碰数据库、不改 production pin 文件
 #       （pin 更新是代码变更，走 repo → 镜像重建 → 部署，见 runbook §步骤 10）。
 #
@@ -40,7 +40,7 @@
 # ===========================================================================
 set -euo pipefail
 
-SSH_HOST="${PT_RELEASE_SSH_HOST:-homePC}"
+SSH_HOST="${PT_RELEASE_SSH_HOST:-homepc}"
 # REMOTE_PLUGINS_ROOT / RELEASES_DIR / RELEASE_LOG 在 die() 定义之后解析（见下）。
 HEALTH_URL="${PT_RELEASE_HEALTH_URL:-https://pt.solarise94.fun/healthz}"
 MIN_FREE_MB="${PT_RELEASE_MIN_FREE_MB:-512}"

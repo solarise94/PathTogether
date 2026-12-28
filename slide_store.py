@@ -875,6 +875,21 @@ def update_note(slide_id, note, *, conn=None) -> bool:
     return _update_meta_column(slide_id, "note", _clean_note(note), conn=conn)
 
 
+def update_default_display_name(slide_id, original_filename, display_name):
+    """Normalize an imported name without overwriting a concurrent user rename."""
+    value = _clean_display_name(display_name)
+    with _session() as c:
+        with c.cursor() as cur:
+            cur.execute(
+                "UPDATE slides SET display_name=%s, updated_at=now() "
+                "WHERE slide_id=%s AND original_filename=%s "
+                "AND asset_state IN ('staging','ready') "
+                "AND (display_name IS NULL OR display_name='' "
+                "OR display_name=original_filename)",
+                (value, slide_id, original_filename))
+            return cur.rowcount == 1
+
+
 def set_public(slide_id, public, *, conn=None) -> bool:
     """切换 public 可见位：只动元数据（授权关系不受影响）。行缺失返回 False。"""
     return _update_meta_column(slide_id, "public", bool(public), conn=conn)

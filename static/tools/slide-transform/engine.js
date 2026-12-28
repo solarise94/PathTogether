@@ -1693,15 +1693,23 @@ export function isOmeProfile(profile) {
   return profile === OUTPUT_PROFILES.BF_OME || profile === OUTPUT_PROFILES.FL_OME;
 }
 
-/// Local/uploaded file name for a job's artifact: `.ome.tif` for both OME
-/// profiles (Bio-Formats and the platform registry key OME on it), `.tif`
-/// for the classic pyramid. The source extension is dropped (CMU-1.svs →
-/// CMU-1.ome.tif, CMU-1.tiff → CMU-1.ome.tif); MRXS bundle jobs are named
-/// after the entry stem.
+/// Naming follows independent image channels, not the source vendor or
+/// whether RGB happens to be stored with OME-XML. RGB(A) is one color image.
+export function outputFileExtension(job) {
+  if (jobOutputProfile(job) !== OUTPUT_PROFILES.FL_OME) return '.tif';
+  const channels = (job && job.result && job.result.channels)
+    || (job && job.channels);
+  // Old records without channel details still declare a multichannel output
+  // format. An explicit single-channel result takes precedence over that.
+  return Array.isArray(channels) && channels.length === 1 ? '.tif' : '.ome.tif';
+}
+
+/// Export and upload share this rule. Strip the full compound TIFF suffix so
+/// reopening an OME-TIFF never produces a duplicate `.ome.ome.tif` suffix.
 export function outputFileName(sourceName, job) {
   const base = String(sourceName || 'slide')
-    .replace(/\.(kfb|kfbf|svs|scn|ndpi|bif|tmap|tif|tiff|mrxs|vms|bmp|jpg|jpeg)$/i, '') || 'slide';
-  return isOmeProfile(jobOutputProfile(job)) ? `${base}.ome.tif` : `${base}.tif`;
+    .replace(/\.(ome\.tiff?|kfb|kfbf|svs|scn|ndpi|bif|tmap|tif|tiff|mrxs|vms|bmp|jpg|jpeg)$/i, '') || 'slide';
+  return `${base}${outputFileExtension(job)}`;
 }
 
 /// showSaveFilePicker `types` for a job's artifact (the suggested

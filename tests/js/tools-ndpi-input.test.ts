@@ -158,10 +158,11 @@ describe("NDPI sniff（有界 staging 前探测）", () => {
 });
 
 describe("NDPI 命名与常量", () => {
-	it("outputFileName 剥掉 .ndpi 并按 profile 命名", () => {
+	it("outputFileName 剥掉 .ndpi 并按通道数命名", () => {
+		// NDPI 是单幅颜色图像：OME 封装也保持 .tif
 		const ome = { outputProfile: E.OUTPUT_PROFILES.BF_OME };
 		const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC };
-		expect(E.outputFileName("CMU-1.ndpi", ome)).toBe("CMU-1.ome.tif");
+		expect(E.outputFileName("CMU-1.ndpi", ome)).toBe("CMU-1.tif");
 		expect(E.outputFileName("CMU-1.ndpi", classic)).toBe("CMU-1.tif");
 	});
 

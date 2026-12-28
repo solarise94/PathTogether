@@ -1403,7 +1403,7 @@ function renderOutputSummary() {
   const modality = probeDoc().modality;
   const profile = page.outputLockedProfile
     || (modality === 'brightfield' ? selectedOutputProfile() : E.defaultOutputProfile(modality));
-  const ext = E.isOmeProfile(profile) ? '.ome.tif' : '.tif';
+  const ext = E.outputFileExtension({ outputProfile: profile, channels: probeDoc().channels });
   els.outputSummaryText.textContent = t('tools.summary.output.line', {
     name: t(`tools.jobs.format.${profile}`),
     ext,

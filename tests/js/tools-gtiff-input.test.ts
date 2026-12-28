@@ -167,12 +167,14 @@ describe("转换器输出与 OME-TIFF 不是转换输入", () => {
 });
 
 describe("通用 TIFF 命名与常量", () => {
-	it("outputFileName 剥掉 .tif / .tiff 并按 profile 命名", () => {
+	it("outputFileName 剥掉 .tif / .tiff 并按通道数命名", () => {
+		// 单个 RGB 图像属于单色情形：OME 封装也保持 .tif；多通道才加 .ome
 		const ome = { outputProfile: E.OUTPUT_PROFILES.BF_OME };
 		const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC };
-		expect(E.outputFileName("CMU-1.tiff", ome)).toBe("CMU-1.ome.tif");
+		expect(E.outputFileName("CMU-1.tiff", ome)).toBe("CMU-1.tif");
 		expect(E.outputFileName("CMU-1.tiff", classic)).toBe("CMU-1.tif");
-		expect(E.outputFileName("CMU-1.tif", ome)).toBe("CMU-1.ome.tif");
+		expect(E.outputFileName("CMU-1.tif", ome)).toBe("CMU-1.tif");
+		expect(E.outputFileName("CMU-1.ome.tif", ome)).toBe("CMU-1.tif");
 	});
 
 	it("适配器常量与核心一致（v1 / l0-box2）", () => {

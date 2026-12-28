@@ -1,11 +1,11 @@
-# homePC Admin 插件发布与回滚 Runbook（§16.1 发布底座）
+# homepc Admin 插件发布与回滚 Runbook（§16.1 发布底座）
 
 > 本文是 `docs/admin-billing-plugin-implementation-plan.md` §16.1 的**可执行**
 > runbook（PR3b 交付的第 1 步：发布脚本 + 文档；**本文不代表任何步骤已执行**）。
 > 配套脚本：`scripts/release-plugin-bundle.sh`（在操作者工作站执行，所有远程
-> 操作经 `ssh homePC` alias，不硬编码 IP）。
+> 操作经 `ssh homepc` alias，不硬编码 IP）。
 >
-> 连接方式（权威）：SSH alias `homePC`（见 `docs/demo-deployment.md` 地址字段
+> 连接方式（权威）：SSH alias `homepc`（见 `docs/demo-deployment.md` 地址字段
 > 三分法——alias 是权威连接方式，公网/解析端点与 LAN 地址只是现状描述）。
 >
 > 路径约定：
@@ -42,7 +42,7 @@ scripts/release-plugin-bundle.sh          # 打印用法
 匿名 volume 不可引用、不可纳入备份清单，必须先迁具名卷。
 
 ```sh
-ssh homePC '
+ssh homepc '
   set -e
   cid=$(podman ps -q --filter name=histopilot-demo)
   anon=$(podman inspect -f "{{range .Mounts}}{{if eq .Destination \"/data/config\"}}{{.Name}}{{end}}{{end}}" "$cid")
@@ -73,7 +73,7 @@ ssh homePC '
 现有 `project-sync-backup.timer` 不算本项目备份；建立独立清单：
 
 ```sh
-ssh homePC '
+ssh homepc '
   set -e
   B=~/svs-viewer-demo-data/backups/admin-release-$(date -u +%Y%m%dT%H%M%SZ)
   install -d -m 0700 "$B"
@@ -92,7 +92,7 @@ ssh homePC '
   find "$B" -maxdepth 1 -type f -printf "%f %s bytes\n"
 '
 # 含 credential 的 config 备份加密（保留期 >= 30 天，密钥离线保存）：
-ssh homePC 'gpg --symmetric --cipher-algo AES256 -o "$B/histopilot-config.tgz.gpg" "$B/histopilot-config.tgz" && rm -f "$B/histopilot-config.tgz"'
+ssh homepc 'gpg --symmetric --cipher-algo AES256 -o "$B/histopilot-config.tgz.gpg" "$B/histopilot-config.tgz" && rm -f "$B/histopilot-config.tgz"'
 ```
 
 **验收**：备份目录 0700、文件 0600；清单含 `pg.dump / plugins-releases.tgz /
@@ -104,7 +104,7 @@ tar 清单打出来人工核对。
 在隔离目录（不碰 live 数据）验证备份可还原：
 
 ```sh
-ssh homePC '
+ssh homepc '
   set -e
   B=<上一步的备份目录>
   R=~/restore-drill-$(date -u +%Y%m%d%H%M%S); install -d -m 0700 "$R"
@@ -137,7 +137,7 @@ ssh homePC '
 （PR3b 之后）用同一机制：
 
 ```sh
-ssh homePC '
+ssh homepc '
   set -e
   P=~/svs-viewer-demo-data/plugins; cd "$P"
   install -d releases
@@ -150,7 +150,7 @@ scripts/release-plugin-bundle.sh preflight histopilot <version> --pin <sha256>
 scripts/release-plugin-bundle.sh switch histopilot <version>
 scripts/release-plugin-bundle.sh verify histopilot <version>
 # 旧普通目录重命名保留一个观察期后删除（不再是发布语义的一部分）
-ssh homePC 'cd ~/svs-viewer-demo-data/plugins && mv histopilot histopilot.legacy-$(date -u +%Y%m%d) 2>/dev/null || true'
+ssh homepc 'cd ~/svs-viewer-demo-data/plugins && mv histopilot histopilot.legacy-$(date -u +%Y%m%d) 2>/dev/null || true'
 ```
 
 **验收**：`ls -l ~/svs-viewer-demo-data/plugins` 显示
@@ -164,7 +164,7 @@ manifest hash）无告警，Viewer `/` 与 `/plugins/sample-annotator/ui/main.js
 发布者只在宿主机 releases 写入；容器内不得修改 bundle：
 
 ```sh
-ssh homePC '
+ssh homepc '
   set -e
   # 重建 pathtogether-demo：把 -v ~/svs-viewer-demo-data/plugins:/data/plugins
   # 换成 -v ~/svs-viewer-demo-data/plugins:/data/plugins:ro
@@ -183,11 +183,11 @@ ssh homePC '
 不能依赖交互 shell 里手工拉起的容器：
 
 ```sh
-ssh homePC 'loginctl show-user "$USER" -p Linger'          # 期望 Linger=yes
-ssh homePC 'systemctl --user list-timers --all | grep -E "pt-|backup"'   # 备份 timer（步骤 3 落 cron/systemd timer）
-ssh homePC 'sudo -n systemctl reboot || echo "计划窗口内人工重启"'
-# 重启后（经 ssh homePC 复连）：
-ssh homePC 'podman ps --filter name=pathtogether-demo --format "{{.Names}} {{.Status}}"'
+ssh homepc 'loginctl show-user "$USER" -p Linger'          # 期望 Linger=yes
+ssh homepc 'systemctl --user list-timers --all | grep -E "pt-|backup"'   # 备份 timer（步骤 3 落 cron/systemd timer）
+ssh homepc 'sudo -n systemctl reboot || echo "计划窗口内人工重启"'
+# 重启后（经 ssh homepc 复连）：
+ssh homepc 'podman ps --filter name=pathtogether-demo --format "{{.Names}} {{.Status}}"'
 curl -fsS https://pt.solarise94.fun/healthz
 ```
 
@@ -199,10 +199,10 @@ curl -fsS https://pt.solarise94.fun/healthz
 
 ```sh
 # 备份新鲜度（PG 与 outbox/config 备份都应在最近 24h 内）
-ssh homePC 'find ~/svs-viewer-demo-data/backups -name pg.dump -mtime -1 -print | grep -q . && echo PG_BACKUP_FRESH'
+ssh homepc 'find ~/svs-viewer-demo-data/backups -name pg.dump -mtime -1 -print | grep -q . && echo PG_BACKUP_FRESH'
 # 磁盘 / 目标 release 不存在 / manifest+hash / symlink target 在根内 / 容器挂载 RO
 scripts/release-plugin-bundle.sh preflight pathtogether-admin <version> --pin <sha256>
-ssh homePC 'podman inspect pathtogether-demo --format "{{range .Mounts}}{{if eq .Destination \"/data/plugins\"}}{{.Options}}{{end}}{{end}}" | grep -qw ro && echo PLUGIN_MOUNT_RO'
+ssh homepc 'podman inspect pathtogether-demo --format "{{range .Mounts}}{{if eq .Destination \"/data/plugins\"}}{{.Options}}{{end}}{{end}}" | grep -qw ro && echo PLUGIN_MOUNT_RO'
 ```
 
 **验收**：三条命令全部通过（脚本任一检查失败即非零退出——此时停止，不 stage
@@ -214,11 +214,11 @@ ssh homePC 'podman inspect pathtogether-demo --format "{{range .Mounts}}{{if eq 
 旧代码可与新表共存）；HistoPilot outbox 部署后保持 shadow ingest：
 
 ```sh
-# 工作站 → 构建镜像 → rsync 代码 → homePC 重建 pathtogether-demo（按 demo-deployment 惯例）
-ssh homePC 'cd ~/pathtogether-demo && podman build -t pathtogether-demo:latest . && podman rm -f pathtogether-demo && <原 run 命令>'
+# 工作站 → 构建镜像 → rsync 代码 → homepc 重建 pathtogether-demo（按 demo-deployment 惯例）
+ssh homepc 'cd ~/pathtogether-demo && podman build -t pathtogether-demo:latest . && podman rm -f pathtogether-demo && <原 run 命令>'
 curl -fsS https://pt.solarise94.fun/healthz
 # 迁移已应用（启动期 ensure_schema 自动执行）
-ssh homePC 'podman exec pg-svs-demo psql -U svs -d svs_demo -c "\dt billing_*" -c "\dt ai_usage_events"'
+ssh homepc 'podman exec pg-svs-demo psql -U svs -d svs_demo -c "\dt billing_*" -c "\dt ai_usage_events"'
 ```
 
 **验收**：healthz 200；`billing_accounts / billing_price_books / billing_rates /
@@ -260,7 +260,7 @@ scripts/release-plugin-bundle.sh verify pathtogether-admin <version>
 curl -sI https://pt.solarise94.fun/admin | head -3            # 匿名：302
 # owner/user 用浏览器验证（登录 → /admin；owner 再开身份预览访问 /admin 须 403）
 # 重启复验：
-ssh homePC 'podman restart pathtogether-demo'
+ssh homepc 'podman restart pathtogether-demo'
 curl -fsS https://pt.solarise94.fun/healthz && curl -sI https://pt.solarise94.fun/admin | head -1
 ```
 

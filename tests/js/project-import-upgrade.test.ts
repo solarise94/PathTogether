@@ -538,13 +538,15 @@ describe("壳模板：侧栏两主入口 + 抽屉 + 对话框（W3/W4/W6）", ()
 		expect(shellSrc).toContain('id="pcd-slides-list"');
 	});
 
-	it("导入抽屉：本地/百度两页签 + 目标位置 + 任务列表", () => {
+	it("导入抽屉：只保留本地文件页签 + 目标位置 + 任务列表", () => {
 		expect(shellSrc).toContain('id="import-tab-local"');
-		expect(shellSrc).toContain('id="import-tab-baidu"');
 		expect(shellSrc).toContain('id="import-target-select"');
 		expect(shellSrc).toContain('id="import-task-list"');
-		expect(shellSrc).toContain('id="baidu-list-btn"');
-		expect(shellSrc).toContain('id="baidu-import-btn"');
+		// 百度分享导入已下线：页签与面板都不再渲染（服务端端点同样拒绝）
+		expect(shellSrc).not.toContain('id="import-tab-baidu"');
+		expect(shellSrc).not.toContain('id="import-panel-baidu"');
+		expect(shellSrc).not.toContain('id="baidu-list-btn"');
+		expect(shellSrc).not.toContain('id="baidu-import-btn"');
 	});
 
 	it("申请新格式支持：字段为可见 label（非 placeholder-only）", () => {

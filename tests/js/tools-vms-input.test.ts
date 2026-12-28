@@ -178,11 +178,12 @@ describe("planVmsBundle / planBundle（完整复制前计划）", () => {
 });
 
 describe("VMS 命名与常量", () => {
-  it("outputFileName 剥掉 .vms 并按 profile 命名", () => {
+  it("outputFileName 剥掉 .vms 并按通道数命名", () => {
+    // VMS 拼接结果是单幅颜色图像：OME 封装也不改后缀
     const ome = { outputProfile: E.OUTPUT_PROFILES.BF_OME };
     const classic = { outputProfile: E.OUTPUT_PROFILES.BF_CLASSIC };
     expect(E.outputFileName("CMU-1-40x - 2010-01-12 13.24.05.vms", ome)).toBe(
-      "CMU-1-40x - 2010-01-12 13.24.05.ome.tif");
+      "CMU-1-40x - 2010-01-12 13.24.05.tif");
     expect(E.outputFileName("CMU-1.vms", classic)).toBe("CMU-1.tif");
   });
 

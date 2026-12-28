@@ -110,7 +110,7 @@ HistoPilot 当前 `RequestMetrics` 只有：
 - 插件目录当前以 RW 方式挂载，`plugins/histopilot` 是普通目录；当前不存在 `plugins/releases` 或原子切换 symlink；
 - HistoPilot `/data/sessions` 是宿主机 bind mount，但 `/data/config` 是随机 ID 的匿名 Podman volume；
 - rootless 用户 `Linger=yes`；已有 `project-sync-backup.timer`，但其脚本只备份 `youtube-trans` 和 `projects-cuda`，**不覆盖** `svs-viewer-demo-data`、usage outbox、插件目录或匿名 config volume；
-- 本机 `ssh homePC` 的实际端点见各工作站 `~/.ssh/config`（alias 为权威连接方式）；`docs/demo-deployment.md`（本地保留，不进仓库）另记录历史 LAN 地址。两者用途可能不同，发布 runbook 应以 SSH alias 为连接入口，并分别标注公网 SSH 端点和 LAN 地址，不能把二者直接互相替换。真实地址不得写入本仓库（2026-09-16 隐私审计）。
+- 本机 `ssh homepc` 的实际端点见各工作站 `~/.ssh/config`（alias 为权威连接方式）；`docs/demo-deployment.md`（本地保留，不进仓库）另记录历史 LAN 地址。两者用途可能不同，发布 runbook 应以 SSH alias 为连接入口，并分别标注公网 SSH 端点和 LAN 地址，不能把二者直接互相替换。真实地址不得写入本仓库（2026-09-16 隐私审计）。
 
 本方案不新增官网后台容器，也不新增 admin 服务容器。PathTogether 主程序首次升级后，admin UI bundle 可以沿用现有插件目录独立发布。但 §16 的版本化 staging、原子切换、具名 config volume、专用备份与恢复演练是 PR3 的发布前置条件，不是已经具备的能力。上线时应把 PathTogether 对插件目录的挂载收紧为只读；发布动作在宿主机完成原子换版。
 
@@ -1086,7 +1086,7 @@ acquisition_conversions_total{source_code}
 
 当前部署尚不具备 releases/symlink 和完整备份，所以先完成“发布底座”，再部署功能：
 
-1. 新增可审阅的 homePC 发布脚本与 runbook，脚本只接受版本化 bundle 目录，不接受对 live 目录原地 rsync；所有远程命令使用 `ssh homePC` alias，不硬编码公网或 LAN IP；
+1. 新增可审阅的 homePC 发布脚本与 runbook，脚本只接受版本化 bundle 目录，不接受对 live 目录原地 rsync；所有远程命令使用 `ssh homepc` alias，不硬编码公网或 LAN IP；
 2. 把 HistoPilot `/data/config` 从匿名 volume 迁入具名 `histopilot-config` volume：先停写、复制、校验文件数/hash/权限，再以新卷启动并健康检查；旧匿名卷在至少一次恢复演练和保留期结束前不删除；
 3. 建立专用备份：PostgreSQL 逻辑备份、`plugins/releases`、`sidecar-sessions/usage-outbox`、具名 HistoPilot config，以及必要的非敏感部署配置。备份目录 0700、文件 0600；含 credential 的 config 备份必须加密并设置保留期。现有 `project-sync-backup.timer` 不算本项目备份；
 4. 做一次隔离目录恢复演练，验证数据库可还原、pending/dead 文件不丢、plugin manifest hash 一致、config 权限保持；

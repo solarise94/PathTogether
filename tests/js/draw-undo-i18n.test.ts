@@ -48,7 +48,7 @@ describe("工单 D：i18n 键中英成对", () => {
 
 describe("工单 D：裁剪导出与标注保存隔离", () => {
   it("saveCrop（保存图片）不产生标注：无 POST /api/annotation", () => {
-    const m = /function saveCrop\(\)/.exec(appSrc);
+    const m = /function saveCrop\([^)]*\)/.exec(appSrc);
     expect(m).toBeTruthy();
     const start = m!.index;
     const end = appSrc.indexOf("\n  function ", start + 10);
